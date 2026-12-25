@@ -60,7 +60,7 @@ jobs:
         run: |
           VERSION_NAME=$(grep -E '^\s*versionName\s*=\s*' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/' | tr -d '[:space:]')
           VERSION_CODE=$(grep -E '^\s*versionCode\s*=\s*' app/build.gradle.kts | sed -E 's/.*=\s*([0-9]+).*/\1/' | tr -d '[:space:]')
-          AUTO_TAG="v${VERSION_NAME}"
+          AUTO_TAG="${VERSION_CODE}-${VERSION_NAME}"
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.tag_override }}"
