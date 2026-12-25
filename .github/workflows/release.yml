@@ -113,16 +113,6 @@ jobs:
               --notes "${NOTES}"
           fi
 
-      - name: Sync Codebase to LSPosed Repo on Release Success
-        env:
-          LSP_TOKEN: ${{ secrets.LSP_REPO_TOKEN }}
-        run: |
-          git config --local --unset-all http.https://github.com/.extraheader || true
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add lsposed "https://${LSP_TOKEN}@github.com/Xposed-Modules-Repo/io.github.marukon.adalkeyisolator.git" || git remote set-url lsposed "https://${LSP_TOKEN}@github.com/Xposed-Modules-Repo/io.github.marukon.adalkeyisolator.git"
-          git push lsposed main:main || git push lsposed main:main --force
-
       - name: Clean up Keystore and Build Artifacts
         if: always()
         run: |
