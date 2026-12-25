@@ -25,6 +25,8 @@ class MainHook : XposedModule() {
     private val bootHooked = AtomicBoolean(false)
     private val appHooked = AtomicBoolean(false)
     private val firstRewriteLogged = AtomicBoolean(false)
+    @Volatile
+    private var providerVisible: Boolean? = null
     private val hookedClassLoaders = Collections.newSetFromMap(IdentityHashMap<ClassLoader, Boolean>())
     private val msalHookLabels = CopyOnWriteArraySet<String>()
 
@@ -125,7 +127,6 @@ class MainHook : XposedModule() {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     setResult(Activity.RESULT_OK, pkg, buildStatusBundle(pkg))
-                    reportStatusAsync(pkg)
                 }
             }
             app.registerReceiver(receiver, IntentFilter(ACTION_PING), Context.RECEIVER_EXPORTED)
@@ -160,10 +161,25 @@ class MainHook : XposedModule() {
         }
     }
 
+    private fun canReachStatusProvider(ctx: Context): Boolean {
+        providerVisible?.let { return it }
+        synchronized(this) {
+            providerVisible?.let { return it }
+            val resolved = runCatching {
+                ctx.packageManager.resolveContentProvider(
+                    StatusProvider.AUTHORITY,
+                    PackageManager.ComponentInfoFlags.of(0L)
+                )
+            }.getOrNull()
+            return (resolved != null).also { providerVisible = it }
+        }
+    }
+
     private fun reportStatusAsync(pkg: String?) {
         val ctx = appContext ?: return
         val pkgName = pkg ?: return
         if (Application.getProcessName() != pkgName) return
+        if (!canReachStatusProvider(ctx)) return
         Thread({
             runCatching {
                 ctx.contentResolver.call(

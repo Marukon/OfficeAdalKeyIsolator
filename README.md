@@ -35,7 +35,19 @@
 
 1. **按已安装应用计算的作用域状态**：通过 `XposedService.getScope()` 与 `XposedService.getRunningTargets()` 仅针对设备上**已安装**的 Office 应用统计作用域勾选比例与进程注入状态，支持一键发起 `requestScope` 申请缺失作用域；未安装应用折叠收纳于底部。
 2. **多变体静态兼容检查**：利用目标应用的 `ClassLoader` 扫描 4 组关键入口（同时兼容标准 MSAL 与 R8 内联后的 `getAlias()` 变体），升级后若有签名变动可直接定位缺失项。
-3. **跨进程有序广播实测回执**：模块页通过 `sendOrderedBroadcast` 直接探测运行中的 Office 进程（绕开目标应用缺少 `<queries>` 对模块 `ContentProvider` 的包可见性限制），同步取回 `KeyStore` / MSAL Hook 挂载数与实际改写次数。列表卡片默认简洁显示“Hook 成功”等状态，点击卡片展开完整详情，异常或兼容缺失块支持点击一键复制诊断信息。
+3. **跨进程有序广播实测回执**：模块页通过 `sendOrderedBroadcast` 直接探测运行中的 Office 进程（绕开目标应用缺少 `<queries>` 对模块 `ContentProvider` 的包可见性限制），同步取回 `KeyStore` / MSAL Hook 挂载数与实际改写次数；后台 `ContentProvider.call` 上报前会先经 `resolveContentProvider` 判断包可见性，避免在未声明 `<queries>` 的宿主进程中产生无效线程与 `Failed to find provider info` 日志噪声。列表卡片默认简洁显示“Hook 成功”等状态，点击卡片展开完整详情，异常或兼容缺失块支持点击一键复制诊断信息。
+
+> **多账户说明**：同一应用内登录多个微软账户（例如两个个人账户）共享该应用自身的 `adalks` 与隔离别名 `AdalKey_<packageName>`，不会互相覆盖，模块按包名隔离的机制同样完整覆盖多账户场景。
+
+## 已验证目标版本（2026-12）
+
+| 应用 | 包名 | 已验证版本 | 变体特征 |
+| --- | --- | --- | --- |
+| Microsoft 365 (Copilot) | `com.microsoft.office.officehubrow` | `16.0.20813.20018` | R8 精简签名（`getAlias()` ×2 + `KeyStore` ×13 + Builder ×2） |
+| Microsoft Excel | `com.microsoft.office.excel` | `16.0.20806.20008` | 标准签名（MSAL ×5 + `KeyStore` ×13 + Builder ×2） |
+| Microsoft Word | `com.microsoft.office.word` | `16.0.20806.20008` | 标准签名（MSAL ×5 + `KeyStore` ×13 + Builder ×2） |
+| Microsoft PowerPoint | `com.microsoft.office.powerpoint` | `16.0.20806.20008` | 标准签名（MSAL ×5 + `KeyStore` ×13 + Builder ×2） |
+| Microsoft OneNote | `com.microsoft.office.onenote` | `16.0.20625.20126` | 标准签名（MSAL ×5 + `KeyStore` ×13 + Builder ×2） |
 
 ---
 

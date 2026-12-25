@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private var compatCache: Map<String, CompatCheckResult> = emptyMap()
     private val expandedPackages = mutableSetOf<String>()
     private var uninstalledExpanded = false
+    private var skipNextResumeRefresh = false
 
     data class CompatCheckResult(
         val installed: Boolean,
@@ -115,11 +116,16 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        skipNextResumeRefresh = true
         refreshAll(pingRunning = true)
     }
 
     override fun onResume() {
         super.onResume()
+        if (skipNextResumeRefresh) {
+            skipNextResumeRefresh = false
+            return
+        }
         refreshAll(pingRunning = true)
     }
 
@@ -332,7 +338,7 @@ class MainActivity : AppCompatActivity() {
 
         val variantLabel = when {
             matched < 4 -> "兼容检测不完整 ($matched/4)"
-            usedR8Fallback -> "R8 精简签名 (getAlias + KeyStore)"
+            usedR8Fallback -> "R8 精简签名 (Factory/ctor 已内联，由 getAlias + KeyStore 拦截)"
             else -> "标准 MSAL 签名 (Factory + Ctor + getAlias)"
         }
 
@@ -505,7 +511,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "○ 当前未运行（冷启动按作用域注入）"
             }
             val compatText = if (compatOk) {
-                "✓ 4/4 类签名完整兼容 · ${compat.variantLabel}"
+                "✓ 4/4 关键入口兼容 · ${compat.variantLabel}"
             } else {
                 "⚠ ${compat.matchedItems}/${compat.totalItems} 部分缺失"
             }
