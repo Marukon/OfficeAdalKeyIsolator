@@ -20,6 +20,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.materialswitch.MaterialSwitch
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
@@ -35,6 +36,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvHookSummary: TextView
     private lateinit var btnRefresh: MaterialButton
     private lateinit var btnRequestScope: MaterialButton
+    private lateinit var tvAccountIsolationBadge: TextView
+    private lateinit var swAccountIsolation: MaterialSwitch
     private lateinit var llInstalledList: LinearLayout
     private lateinit var tvNoInstalled: TextView
     private lateinit var cardUninstalled: MaterialCardView
@@ -47,6 +50,9 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var xposedService: XposedService? = null
+
+    private var accountIsolationEnabled = false
+    private var updatingIsolationSwitch = false
 
     private var compatCache: Map<String, CompatCheckResult> = emptyMap()
     private val expandedPackages = mutableSetOf<String>()
@@ -80,6 +86,8 @@ class MainActivity : AppCompatActivity() {
         tvHookSummary = findViewById(R.id.tvHookSummary)
         btnRefresh = findViewById(R.id.btnRefresh)
         btnRequestScope = findViewById(R.id.btnRequestScope)
+        tvAccountIsolationBadge = findViewById(R.id.tvAccountIsolationBadge)
+        swAccountIsolation = findViewById(R.id.swAccountIsolation)
         llInstalledList = findViewById(R.id.llInstalledList)
         tvNoInstalled = findViewById(R.id.tvNoInstalled)
         cardUninstalled = findViewById(R.id.cardUninstalled)
@@ -89,9 +97,34 @@ class MainActivity : AppCompatActivity() {
 
         tvVersionBadge.text = "v${BuildConfig.VERSION_NAME}"
         tintPill(tvVersionBadge, R.color.status_idle_bg, R.color.status_idle_fg)
+        renderAccountIsolationSwitch(connected = false, enabled = false)
 
         btnRefresh.setOnClickListener { refreshAll(pingRunning = true) }
         btnRequestScope.setOnClickListener { requestMissingScopes() }
+        swAccountIsolation.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingIsolationSwitch) return@setOnCheckedChangeListener
+            val service = xposedService
+            if (service == null) {
+                renderAccountIsolationSwitch(connected = false, enabled = false)
+                return@setOnCheckedChangeListener
+            }
+            val saved = runCatching {
+                service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
+                    .edit()
+                    .putBoolean(MainHook.KEY_ACCOUNT_ISOLATION_ENABLED, isChecked)
+                    .apply()
+                true
+            }.getOrDefault(false)
+            if (saved) {
+                accountIsolationEnabled = isChecked
+                renderAccountIsolationSwitch(connected = true, enabled = isChecked)
+                Toast.makeText(this, R.string.toast_account_isolation_restart, Toast.LENGTH_LONG).show()
+                renderCards()
+            } else {
+                renderAccountIsolationSwitch(connected = true, enabled = accountIsolationEnabled)
+                Toast.makeText(this, R.string.toast_account_isolation_save_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
         cardUninstalled.setOnClickListener {
             uninstalledExpanded = !uninstalledExpanded
             tvUninstalledBody.visibility = if (uninstalledExpanded) View.VISIBLE else View.GONE
@@ -101,7 +134,13 @@ class MainActivity : AppCompatActivity() {
         XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
             override fun onServiceBind(service: XposedService) {
                 xposedService = service
+                val loaded = runCatching {
+                    service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
+                        .getBoolean(MainHook.KEY_ACCOUNT_ISOLATION_ENABLED, false)
+                }.getOrDefault(false)
+                accountIsolationEnabled = loaded
                 runOnUiThread {
+                    renderAccountIsolationSwitch(connected = true, enabled = loaded)
                     updateHeaderStatus(service)
                     refreshAll(pingRunning = true)
                 }
@@ -110,6 +149,7 @@ class MainActivity : AppCompatActivity() {
             override fun onServiceDied(service: XposedService) {
                 xposedService = null
                 runOnUiThread {
+                    renderAccountIsolationSwitch(connected = false, enabled = accountIsolationEnabled)
                     showDisconnected()
                     renderCards()
                 }
@@ -118,6 +158,27 @@ class MainActivity : AppCompatActivity() {
 
         skipNextResumeRefresh = true
         refreshAll(pingRunning = true)
+    }
+
+    private fun renderAccountIsolationSwitch(connected: Boolean, enabled: Boolean) {
+        updatingIsolationSwitch = true
+        swAccountIsolation.isEnabled = connected
+        swAccountIsolation.isChecked = enabled
+        updatingIsolationSwitch = false
+        when {
+            !connected -> {
+                tvAccountIsolationBadge.setText(R.string.account_isolation_disconnected)
+                tintPill(tvAccountIsolationBadge, R.color.status_idle_bg, R.color.status_idle_fg)
+            }
+            enabled -> {
+                tvAccountIsolationBadge.setText(R.string.account_isolation_on)
+                tintPill(tvAccountIsolationBadge, R.color.status_ok_bg, R.color.status_ok_fg)
+            }
+            else -> {
+                tvAccountIsolationBadge.setText(R.string.account_isolation_off)
+                tintPill(tvAccountIsolationBadge, R.color.status_idle_bg, R.color.status_idle_fg)
+            }
+        }
     }
 
     override fun onResume() {
@@ -394,6 +455,7 @@ class MainActivity : AppCompatActivity() {
 
         var fullSuccessCount = 0
         var totalRewrites = 0
+        var totalSsoBlocks = 0
 
         for ((pkg, label) in installedList) {
             val compat = compatCache[pkg] ?: continue
@@ -410,8 +472,16 @@ class MainActivity : AppCompatActivity() {
             val reportedVer = statusPrefs.getString("${pkg}_version", "").orEmpty()
             val hookDetails = statusPrefs.getString("${pkg}_hook_details", "").orEmpty()
             val err = statusPrefs.getString("${pkg}_error", "").orEmpty()
+            val reportedIsoEnabled = statusPrefs.getBoolean("${pkg}_account_isolation_enabled", false)
+            val ssoHooks = statusPrefs.getInt("${pkg}_sso_hooks", 0)
+            val ssoBlocks = statusPrefs.getInt("${pkg}_sso_blocks", 0)
+            val ssoDetails = statusPrefs.getString("${pkg}_sso_details", "").orEmpty()
             val verMismatch = hasReceipt && reportedVer.isNotEmpty() && compat.versionName.isNotEmpty() && reportedVer != compat.versionName
-            if (hasReceipt && !verMismatch) totalRewrites += rewrites
+            val isoMismatch = service != null && procTargets.isNotEmpty() && hasReceipt && !verMismatch && reportedIsoEnabled != accountIsolationEnabled
+            if (hasReceipt && !verMismatch) {
+                totalRewrites += rewrites
+                if (reportedIsoEnabled) totalSsoBlocks += ssoBlocks
+            }
 
             val receiptOk = hasReceipt && err.isEmpty() && !verMismatch && bootHooks > 0 && msalHooks > 0
             val compatOk = compat.matchedItems == compat.totalItems
@@ -442,13 +512,23 @@ class MainActivity : AppCompatActivity() {
                     "⚠ 需重启刷新",
                     "v${compat.versionName} · 回执属于旧版 $reportedVer"
                 )
+                isoMismatch -> Triple(
+                    HealthState.WARN,
+                    "⚠ 需重启生效",
+                    "v${compat.versionName} · 独立账户隔离设置已变更，请强行停止后重启"
+                )
                 procTargets.isNotEmpty() && receiptOk -> {
                     fullSuccessCount++
                     val pidStr = procTargets.joinToString(",") { it.pid.toString() }
+                    val sub = if (reportedIsoEnabled) {
+                        "v${compat.versionName} · PID $pidStr · 密钥 $rewrites · 隔离 $ssoBlocks"
+                    } else {
+                        "v${compat.versionName} · PID $pidStr · 已改写 $rewrites 次"
+                    }
                     Triple(
                         HealthState.FULL_SUCCESS,
-                        "✓ Hook 成功",
-                        "v${compat.versionName} · PID $pidStr · 已改写 $rewrites 次"
+                        if (reportedIsoEnabled) "✓ 密钥+账户隔离" else "✓ Hook 成功",
+                        sub
                     )
                 }
                 procTargets.isNotEmpty() && hasReceipt && bootHooks > 0 && msalHooks == 0 -> Triple(
@@ -526,6 +606,15 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "○ 尚无进程回执（启用作用域后打开一次 $label 即可生成）"
             }
+            val accountIsoText = when {
+                isoMismatch -> "⚠ 配置已变更（当前=${if (accountIsolationEnabled) "开启" else "关闭"}，进程=${if (reportedIsoEnabled) "开启" else "关闭"}），需强行停止重启"
+                hasReceipt && reportedIsoEnabled -> {
+                    val ssoSuffix = if (ssoDetails.isNotEmpty()) " [$ssoDetails]" else ""
+                    "✓ 已开启 (Hook $ssoHooks 处 · 拦截/隔离 $ssoBlocks 次)$ssoSuffix"
+                }
+                accountIsolationEnabled -> "○ 已开启配置（冷启动 $label 后生效）"
+                else -> "○ 未开启（仅隔离 AdalKey 密钥）"
+            }
 
             val detailText = buildString {
                 append("包名: $pkg (UID ${compat.uid})\n")
@@ -534,6 +623,7 @@ class MainActivity : AppCompatActivity() {
                 append("作用域: $scopeText\n")
                 append("进程状态: $procText\n")
                 append("代码兼容: $compatText\n")
+                append("账户隔离: $accountIsoText\n")
                 append("进程回执: $receiptText")
             }
             tvDetailMeta.text = detailText
@@ -542,6 +632,7 @@ class MainActivity : AppCompatActivity() {
                 if (err.isNotEmpty()) add("Hook 报错: $err")
                 if (!compatOk) add("缺失签名 (${compat.matchedItems}/${compat.totalItems}): ${compat.missingDetails.joinToString(", ")}")
                 if (verMismatch) add("版本不一致: 回执为 $reportedVer，当前已安装 ${compat.versionName}")
+                if (isoMismatch) add("账户隔离配置未同步: 请强行停止 $label 并重新打开")
             }
 
             if (errorReasons.isNotEmpty()) {
@@ -599,7 +690,8 @@ class MainActivity : AppCompatActivity() {
             tvHookSummary.text = "当前设备未检测到 Office 目标应用"
         } else {
             tvNoInstalled.visibility = View.GONE
-            tvHookSummary.text = "已安装 ${installedList.size} 个应用 · 已通过验证 $fullSuccessCount / ${installedList.size} · 累计改写 $totalRewrites 次"
+            val isoSummary = if (accountIsolationEnabled || totalSsoBlocks > 0) " · 同步拦截 $totalSsoBlocks 次" else ""
+            tvHookSummary.text = "已安装 ${installedList.size} 个应用 · 已通过验证 $fullSuccessCount / ${installedList.size} · 密钥改写 $totalRewrites 次$isoSummary"
         }
 
         if (uninstalledList.isNotEmpty()) {

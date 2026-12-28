@@ -57,6 +57,10 @@ class StatusProvider : ContentProvider() {
         const val KEY_VERSION_NAME = "version_name"
         const val KEY_HOOK_DETAILS = "hook_details"
         const val KEY_ERROR = "error"
+        const val KEY_ACCOUNT_ISOLATION_ENABLED = "account_isolation_enabled"
+        const val KEY_SSO_HOOK_COUNT = "sso_hooks"
+        const val KEY_SSO_BLOCK_COUNT = "sso_blocks"
+        const val KEY_SSO_DETAILS = "sso_details"
 
         val TARGET_PACKAGE_SET = setOf(
             "com.microsoft.office.excel",
@@ -70,6 +74,8 @@ class StatusProvider : ContentProvider() {
             val prefs = ctx.getSharedPreferences(PREF_HOOK_STATUS, Context.MODE_PRIVATE)
             val prevVersion = prefs.getString("${pkg}_version", "").orEmpty()
             val prevRewrites = prefs.getInt("${pkg}_rewrite_count", 0)
+            val prevSsoBlocks = prefs.getInt("${pkg}_sso_blocks", 0)
+            val prevIsoEnabled = prefs.getBoolean("${pkg}_account_isolation_enabled", false)
             val newRewrites = extras.getInt(KEY_REWRITE_COUNT, 0)
             val bootCount = extras.getInt(KEY_BOOT_HOOK_COUNT, 0)
             val msalCount = extras.getInt(KEY_MSAL_HOOK_COUNT, 0)
@@ -77,11 +83,21 @@ class StatusProvider : ContentProvider() {
             val versionName = extras.getString(KEY_VERSION_NAME).orEmpty()
             val hookDetails = extras.getString(KEY_HOOK_DETAILS).orEmpty()
             val error = extras.getString(KEY_ERROR).orEmpty()
+            val isoEnabled = extras.getBoolean(KEY_ACCOUNT_ISOLATION_ENABLED, false)
+            val ssoHooks = extras.getInt(KEY_SSO_HOOK_COUNT, 0)
+            val newSsoBlocks = extras.getInt(KEY_SSO_BLOCK_COUNT, 0)
+            val ssoDetails = extras.getString(KEY_SSO_DETAILS).orEmpty()
 
-            val effectiveRewrites = if (prevVersion.isNotEmpty() && versionName.isNotEmpty() && prevVersion != versionName) {
+            val versionChanged = prevVersion.isNotEmpty() && versionName.isNotEmpty() && prevVersion != versionName
+            val effectiveRewrites = if (versionChanged) {
                 newRewrites
             } else {
                 maxOf(prevRewrites, newRewrites)
+            }
+            val effectiveSsoBlocks = if (!isoEnabled || versionChanged || prevIsoEnabled != isoEnabled) {
+                newSsoBlocks
+            } else {
+                maxOf(prevSsoBlocks, newSsoBlocks)
             }
 
             prefs.edit()
@@ -92,6 +108,10 @@ class StatusProvider : ContentProvider() {
                 .putString("${pkg}_version", versionName)
                 .putString("${pkg}_hook_details", hookDetails)
                 .putString("${pkg}_error", error)
+                .putBoolean("${pkg}_account_isolation_enabled", isoEnabled)
+                .putInt("${pkg}_sso_hooks", ssoHooks)
+                .putInt("${pkg}_sso_blocks", effectiveSsoBlocks)
+                .putString("${pkg}_sso_details", ssoDetails)
                 .putLong("${pkg}_updated_at", System.currentTimeMillis())
                 .apply()
         }

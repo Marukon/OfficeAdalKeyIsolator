@@ -30,12 +30,22 @@
   - `android.security.keystore.KeyGenParameterSpec$Builder` 构造函数
   - `android.security.KeyPairGeneratorSpec$Builder.setAlias`
 
-### 2. 三重可用性及升级兼容自检（[MainActivity.kt](app/src/main/java/io/github/marukon/adalkeyisolator/MainActivity.kt) & [StatusProvider.kt](app/src/main/java/io/github/marukon/adalkeyisolator/StatusProvider.kt)）
+### 2. 可选「独立微软账户隔离」模式（[AccountIsolator.kt](app/src/main/java/io/github/marukon/adalkeyisolator/AccountIsolator.kt)）
+在模块设置页开启 **「独立微软账户隔离」**（通过 LibXposed `RemotePreferences` 下发，默认关闭）后，可让 Word、Excel、PowerPoint、OneNote、Microsoft 365 (Copilot) 各自登录不同的**个人微软账号**，切换其中一个不会带动其他应用跟着切换：
+
+- **阻断 Office 跨进程偏好同步**：过滤并拦截 `com.microsoft.office.plat.sharedprefservice.BIND`（`SharedPrefService`）的出站发现、绑定及入站 `onBind`，拦截对同 UID 兄弟包的 `createPackageContext` 跨包读取，并将 `getPackagesForUid(myUid)` 收敛为当前进程包名。
+- **按包名隔离系统 `AccountManager` 槽位**：Office 同 UID 套件共用系统 `AccountManager` 账号类型 `com.microsoft.office`（`OfficeAuthenticationService`）。开启后按包名透明映射 `Account.name` 命名空间（`<name>@@<packageName>`），并隔离 `OnAccountsUpdateListener` 回调，同时屏蔽外部微软账号类型（`com.microsoft.workaccount*` / `com.microsoft.msa.authapp` / `com.microsoft.skydrive*` 等）。
+- **阻断微软全家桶 `TokenShare` 凭证拉取**：过滤并拦截跨包 `com.microsoft.tokenshare.TokenSharingService` 发现、绑定及入站 `onBind`。
+- **隔离认证器 Broker 发现（Authenticator / 公司门户 / 连接至 Windows）**：隐藏 `com.azure.authenticator`、`com.microsoft.appmanager`、`com.microsoft.windowsintune.companyportal`、`com.microsoft.intune` 的 Broker Service / `BrokerContentProvider` / Authenticator 发现，让 MSAL / OneAuth 回退到各自隔离的本地凭证库；同时放行 `FileProvider` 与跨应用文档打开 Intent。
+
+> **注意事项**：切换「独立微软账户隔离」开关后需**强行停止目标 Office 应用**重新打开生效（若运行态与配置不一致，模块卡片会提示 `⚠ 需重启生效`）。首次开启后每个 Office 应用需各自重新登录目标账号；如使用强制依赖 Microsoft Authenticator 条件访问的企业/学校组织账号，请保持此开关关闭。
+
+### 3. 三重可用性及升级兼容自检（[MainActivity.kt](app/src/main/java/io/github/marukon/adalkeyisolator/MainActivity.kt) & [StatusProvider.kt](app/src/main/java/io/github/marukon/adalkeyisolator/StatusProvider.kt)）
 为避免后续微软更新 Office 后改名或重构内部类而难以察觉，模块界面内置三重校验（无需 Root）：
 
 1. **按已安装应用计算的作用域状态**：通过 `XposedService.getScope()` 与 `XposedService.getRunningTargets()` 仅针对设备上**已安装**的 Office 应用统计作用域勾选比例与进程注入状态，支持一键发起 `requestScope` 申请缺失作用域；未安装应用折叠收纳于底部。
 2. **多变体静态兼容检查**：利用目标应用的 `ClassLoader` 扫描 4 组关键入口（同时兼容标准 MSAL 与 R8 内联后的 `getAlias()` 变体），升级后若有签名变动可直接定位缺失项。
-3. **跨进程有序广播实测回执**：模块页通过 `sendOrderedBroadcast` 直接探测运行中的 Office 进程（绕开目标应用缺少 `<queries>` 对模块 `ContentProvider` 的包可见性限制），同步取回 `KeyStore` / MSAL Hook 挂载数与实际改写次数；后台 `ContentProvider.call` 上报前会先经 `resolveContentProvider` 判断包可见性，避免在未声明 `<queries>` 的宿主进程中产生无效线程与 `Failed to find provider info` 日志噪声。列表卡片默认简洁显示“Hook 成功”等状态，点击卡片展开完整详情，异常或兼容缺失块支持点击一键复制诊断信息。
+3. **跨进程有序广播实测回执**：模块页通过 `sendOrderedBroadcast` 直接探测运行中的 Office 进程（绕开目标应用缺少 `<queries>` 对模块 `ContentProvider` 的包可见性限制），同步取回 `KeyStore` / MSAL Hook 挂载数、密钥改写次数以及账户隔离各通道（`SharedPref` / `TokenShare` / `Broker` / `AcctMgr`）实测拦截次数；后台 `ContentProvider.call` 上报前会先经 `resolveContentProvider` 判断包可见性，避免在未声明 `<queries>` 的宿主进程中产生无效线程与 `Failed to find provider info` 日志噪声。列表卡片默认简洁显示“Hook 成功”或“密钥+账户隔离”等状态，点击卡片展开完整详情，异常或兼容缺失块支持点击一键复制诊断信息。
 
 > **多账户说明**：同一应用内登录多个微软账户（例如两个个人账户）共享该应用自身的 `adalks` 与隔离别名 `AdalKey_<packageName>`，不会互相覆盖，模块按包名隔离的机制同样完整覆盖多账户场景。
 

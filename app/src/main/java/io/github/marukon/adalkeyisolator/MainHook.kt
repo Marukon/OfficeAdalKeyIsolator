@@ -46,6 +46,25 @@ class MainHook : XposedModule() {
     @Volatile
     private var lastError: String? = null
 
+    @Volatile
+    private var accountIsolationEnabled: Boolean = false
+
+    private val accountIsolator: AccountIsolator by lazy {
+        AccountIsolator(
+            module = this,
+            logBoth = { priority, msg, tr -> logBoth(priority, msg, tr) },
+            recordError = { msg, tr -> recordError(msg, tr) },
+            onFirstIntercept = { reportStatusAsync(targetPackage) }
+        )
+    }
+
+    private fun readAccountIsolationEnabled(): Boolean = runCatching {
+        getRemotePreferences(PREF_MODULE_CONFIG)
+            .getBoolean(KEY_ACCOUNT_ISOLATION_ENABLED, false)
+    }.onFailure {
+        logBoth(Log.WARN, "Failed to read remote preferences: ${it.message}", it)
+    }.getOrDefault(false)
+
     override fun onPackageReady(param: PackageReadyParam) {
         super.onPackageReady(param)
         val pkg = param.packageName
@@ -59,6 +78,10 @@ class MainHook : XposedModule() {
 
         if (param.isFirstPackage && bootHooked.compareAndSet(false, true)) {
             hookAndroidKeyStore(isolatedAlias)
+            accountIsolationEnabled = readAccountIsolationEnabled()
+            if (accountIsolationEnabled) {
+                accountIsolator.installSystemHooks(activePkg)
+            }
         }
         if (appHooked.compareAndSet(false, true)) {
             hookApplicationOnCreate(activePkg)
@@ -158,6 +181,19 @@ class MainHook : XposedModule() {
             putString(StatusProvider.KEY_VERSION_NAME, cachedVersionName)
             putString(StatusProvider.KEY_HOOK_DETAILS, "KeyStore=${bootHookCount.get()} | MSAL=[$msalSummary]")
             putString(StatusProvider.KEY_ERROR, lastError.orEmpty())
+            putBoolean(StatusProvider.KEY_ACCOUNT_ISOLATION_ENABLED, accountIsolationEnabled)
+            putInt(
+                StatusProvider.KEY_SSO_HOOK_COUNT,
+                if (accountIsolationEnabled) accountIsolator.hookCount.get() else 0
+            )
+            putInt(
+                StatusProvider.KEY_SSO_BLOCK_COUNT,
+                if (accountIsolationEnabled) accountIsolator.totalIntercepts() else 0
+            )
+            putString(
+                StatusProvider.KEY_SSO_DETAILS,
+                if (accountIsolationEnabled) accountIsolator.summaryString() else ""
+            )
         }
     }
 
@@ -321,6 +357,10 @@ class MainHook : XposedModule() {
             msalHookCount.addAndGet(count)
             logBoth(Log.INFO, "Hooked $count MSAL KeyProvider entry points for $pkg -> $isolatedAlias")
         }
+
+        if (accountIsolationEnabled) {
+            accountIsolator.installAppHooks(pkg, classLoader)
+        }
     }
 
     private fun logBoth(priority: Int, msg: String, tr: Throwable? = null) {
@@ -338,6 +378,8 @@ class MainHook : XposedModule() {
         private const val ADAL_KEY_ALIAS = "AdalKey"
         private const val ANDROID_KEY_STORE = "AndroidKeyStore"
         const val ACTION_PING = "io.github.marukon.adalkeyisolator.ACTION_PING"
+        const val PREF_MODULE_CONFIG = "module_config"
+        const val KEY_ACCOUNT_ISOLATION_ENABLED = "account_isolation_enabled"
 
         private const val CLS_PROVIDER_FACTORY =
             "com.microsoft.identity.common.crypto.KeyStoreBackedSecretKeyProviderFactory"

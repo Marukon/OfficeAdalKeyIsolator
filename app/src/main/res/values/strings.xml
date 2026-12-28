@@ -16,4 +16,11 @@
     <string name="copy_full_diagnostic">📋 复制完整诊断报告</string>
     <string name="toast_error_copied">已复制错误信息到剪贴板</string>
     <string name="toast_report_copied">已复制完整诊断报告</string>
+    <string name="account_isolation_title">独立微软账户隔离</string>
+    <string name="account_isolation_desc">开启后阻断 Office 跨应用同步（SharedPrefService / TokenShare / 认证器 Broker），并按包名隔离系统 com.microsoft.office 账号槽位，允许 Word、Excel、Copilot 等分别登录不同个人微软账号。\n切换后需强行停止目标 Office 应用生效；若依赖认证器企业条件访问，请保持关闭。</string>
+    <string name="account_isolation_on">已开启</string>
+    <string name="account_isolation_off">未开启</string>
+    <string name="account_isolation_disconnected">未连接</string>
+    <string name="toast_account_isolation_restart">配置已保存，请强行停止目标 Office 应用并重新打开以生效</string>
+    <string name="toast_account_isolation_save_failed">保存远程配置失败，请检查 LSPosed 连接状态</string>
 </resources>
