@@ -100,10 +100,10 @@ class StatusProvider : ContentProvider() {
             } else {
                 maxOf(prevRewrites, newRewrites)
             }
-            val effectiveSsoBlocks = if (isoMode == "off" || versionChanged || prevIsoMode != isoMode) {
+            val effectiveSsoBlocks = if (isoMode == "off" || versionChanged || prevIsoMode != isoMode || newSsoBlocks > 0) {
                 newSsoBlocks
             } else {
-                maxOf(prevSsoBlocks, newSsoBlocks)
+                prevSsoBlocks
             }
 
             prefs.edit()

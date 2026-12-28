@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.marukon.adalkeyisolator"
         minSdk = 33
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.4.1"
+        versionCode = 8
+        versionName = "1.4.2"
     }
 
     val envKeystorePath = System.getenv("KEYSTORE_PATH")
