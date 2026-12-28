@@ -13,6 +13,8 @@ import android.content.pm.ProviderInfo
 import android.content.pm.ResolveInfo
 import android.content.pm.VersionedPackage
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.util.Log
 import io.github.libxposed.api.XposedModule
@@ -29,6 +31,12 @@ internal class AccountIsolator(
     private val recordError: (msg: String, tr: Throwable?) -> Unit,
     private val onFirstIntercept: () -> Unit
 ) {
+
+    enum class Mode(val wireValue: String) {
+        OFF("off"),
+        PEER_GUARD("peer_guard"),
+        FULL_ISOLATION("isolated")
+    }
 
     val hookCount = AtomicInteger(0)
     val sharedPrefBlocks = AtomicInteger(0)
@@ -77,20 +85,28 @@ internal class AccountIsolator(
         }
     }
 
-    fun installSystemHooks(activePkg: String) {
+    fun installSystemHooks(activePkg: String, mode: Mode, isolatedPeers: Set<String>) {
+        if (mode == Mode.OFF) return
+        val fullIsolation = mode == Mode.FULL_ISOLATION
+        val peerTargets = isolatedPeers.filterTo(HashSet()) { it != activePkg }
+        if (!fullIsolation && peerTargets.isEmpty()) return
+
         val accountSuffix = "$ACCOUNT_SUFFIX_MARKER$activePkg"
-        hookPackageManager(activePkg)
-        hookContextImpl(activePkg)
-        hookContentResolver()
-        hookAccountManager(accountSuffix)
+        hookPackageManager(activePkg, fullIsolation, peerTargets)
+        hookContextImpl(activePkg, fullIsolation, peerTargets)
+        if (fullIsolation) {
+            hookContentResolver()
+        }
+        hookAccountManager(fullIsolation, accountSuffix)
         logBoth(
             Log.INFO,
-            "Account isolation system hooks installed (${hookCount.get()} methods) for $activePkg",
+            "Account isolation hooks installed (${hookCount.get()} methods, mode=${mode.wireValue}, peers=$peerTargets) for $activePkg",
             null
         )
     }
 
-    fun installAppHooks(activePkg: String, classLoader: ClassLoader): Int {
+    fun installAppHooks(activePkg: String, mode: Mode, classLoader: ClassLoader): Int {
+        if (mode != Mode.FULL_ISOLATION) return 0
         var added = 0
         runCatching {
             val sharedPrefSvc = classLoader.loadClass(CLS_SHARED_PREF_SERVICE)
@@ -118,45 +134,81 @@ internal class AccountIsolator(
         return added
     }
 
-    private fun classifyServiceIntent(intent: Intent?, activePkg: String): BlockKind {
+    private fun classifyServiceIntent(
+        intent: Intent?,
+        activePkg: String,
+        fullIsolation: Boolean,
+        peerTargets: Set<String>
+    ): BlockKind {
         if (intent == null) return BlockKind.NONE
         val action = intent.action
         val cls = intent.component?.className
         val targetPkg = intent.`package` ?: intent.component?.packageName
 
-        if (targetPkg != null && targetPkg in BROKER_PACKAGES) {
-            return BlockKind.BROKER
+        if (fullIsolation) {
+            if (targetPkg != null && targetPkg in BROKER_PACKAGES) {
+                return BlockKind.BROKER
+            }
+            if (action != null && action in BROKER_SERVICE_ACTIONS) {
+                return BlockKind.BROKER
+            }
+            if (action == ACTION_SHARED_PREF_BIND || cls == CLS_SHARED_PREF_SERVICE) {
+                if (targetPkg == null || targetPkg != activePkg) {
+                    return BlockKind.SHARED_PREF
+                }
+            }
+            if (action == ACTION_TOKEN_SHARING || cls == CLS_TOKEN_SHARING_SERVICE) {
+                if (targetPkg == null || targetPkg != activePkg) {
+                    return BlockKind.TOKEN_SHARE
+                }
+            }
+            return BlockKind.NONE
         }
-        if (action != null && action in BROKER_SERVICE_ACTIONS) {
-            return BlockKind.BROKER
-        }
-        if (action == ACTION_SHARED_PREF_BIND || cls == CLS_SHARED_PREF_SERVICE) {
-            if (targetPkg == null || targetPkg != activePkg) {
+
+        // PEER_GUARD: only isolate communication targeting isolated peer packages
+        if (targetPkg != null && targetPkg in peerTargets) {
+            if (action == ACTION_SHARED_PREF_BIND || cls == CLS_SHARED_PREF_SERVICE) {
                 return BlockKind.SHARED_PREF
             }
-        }
-        if (action == ACTION_TOKEN_SHARING || cls == CLS_TOKEN_SHARING_SERVICE) {
-            if (targetPkg == null || targetPkg != activePkg) {
+            if (action == ACTION_TOKEN_SHARING || cls == CLS_TOKEN_SHARING_SERVICE) {
                 return BlockKind.TOKEN_SHARE
             }
         }
         return BlockKind.NONE
     }
 
-    private fun classifyResolvedService(ri: ResolveInfo?, intent: Intent?, activePkg: String): BlockKind {
+    private fun classifyResolvedService(
+        ri: ResolveInfo?,
+        intent: Intent?,
+        activePkg: String,
+        fullIsolation: Boolean,
+        peerTargets: Set<String>
+    ): BlockKind {
         val svcInfo = ri?.serviceInfo ?: return BlockKind.NONE
         val svcPkg = svcInfo.packageName
         val svcCls = svcInfo.name
         val action = intent?.action
 
-        if (svcPkg in BROKER_PACKAGES || (action != null && action in BROKER_SERVICE_ACTIONS)) {
-            return BlockKind.BROKER
+        if (fullIsolation) {
+            if (svcPkg in BROKER_PACKAGES || (action != null && action in BROKER_SERVICE_ACTIONS)) {
+                return BlockKind.BROKER
+            }
+            if ((action == ACTION_SHARED_PREF_BIND || svcCls == CLS_SHARED_PREF_SERVICE) && svcPkg != activePkg) {
+                return BlockKind.SHARED_PREF
+            }
+            if ((action == ACTION_TOKEN_SHARING || svcCls == CLS_TOKEN_SHARING_SERVICE) && svcPkg != activePkg) {
+                return BlockKind.TOKEN_SHARE
+            }
+            return BlockKind.NONE
         }
-        if ((action == ACTION_SHARED_PREF_BIND || svcCls == CLS_SHARED_PREF_SERVICE) && svcPkg != activePkg) {
-            return BlockKind.SHARED_PREF
-        }
-        if ((action == ACTION_TOKEN_SHARING || svcCls == CLS_TOKEN_SHARING_SERVICE) && svcPkg != activePkg) {
-            return BlockKind.TOKEN_SHARE
+
+        if (svcPkg in peerTargets) {
+            if (action == ACTION_SHARED_PREF_BIND || svcCls == CLS_SHARED_PREF_SERVICE) {
+                return BlockKind.SHARED_PREF
+            }
+            if (action == ACTION_TOKEN_SHARING || svcCls == CLS_TOKEN_SHARING_SERVICE) {
+                return BlockKind.TOKEN_SHARE
+            }
         }
         return BlockKind.NONE
     }
@@ -167,7 +219,11 @@ internal class AccountIsolator(
         return BROKER_PACKAGES.any { pkg -> authority == pkg || authority.startsWith("$pkg.") }
     }
 
-    private fun hookPackageManager(activePkg: String) {
+    private fun hookPackageManager(
+        activePkg: String,
+        fullIsolation: Boolean,
+        peerTargets: Set<String>
+    ) {
         runCatching {
             val pmClass = Class.forName("android.app.ApplicationPackageManager")
             var hooked = 0
@@ -178,13 +234,20 @@ internal class AccountIsolator(
             }.forEach { method ->
                 module.hook(method).intercept { chain ->
                     val intent = chain.getArg(0) as? Intent
+                    if (fullIsolation) {
+                        val preKind = classifyServiceIntent(intent, activePkg, true, peerTargets)
+                        if (preKind != BlockKind.NONE && intent?.`package` != activePkg) {
+                            recordIntercept(preKind, "queryIntentServices short-circuited ${intent?.action ?: intent?.component}")
+                            return@intercept ArrayList<ResolveInfo>()
+                        }
+                    }
                     val res = chain.proceed()
                     if (res is List<*>) {
                         var filtered = false
                         val kept = ArrayList<Any?>(res.size)
                         for (item in res) {
                             val ri = item as? ResolveInfo
-                            val kind = classifyResolvedService(ri, intent, activePkg)
+                            val kind = classifyResolvedService(ri, intent, activePkg, fullIsolation, peerTargets)
                             if (kind != BlockKind.NONE) {
                                 filtered = true
                                 recordIntercept(kind, "queryIntentServices filtered ${ri?.serviceInfo?.packageName}/${ri?.serviceInfo?.name}")
@@ -206,13 +269,13 @@ internal class AccountIsolator(
             }.forEach { method ->
                 module.hook(method).intercept { chain ->
                     val intent = chain.getArg(0) as? Intent
-                    val preKind = classifyServiceIntent(intent, activePkg)
+                    val preKind = classifyServiceIntent(intent, activePkg, fullIsolation, peerTargets)
                     if (preKind != BlockKind.NONE) {
                         recordIntercept(preKind, "resolveService blocked ${intent?.action ?: intent?.component}")
                         return@intercept null
                     }
                     val res = chain.proceed() as? ResolveInfo ?: return@intercept null
-                    val postKind = classifyResolvedService(res, intent, activePkg)
+                    val postKind = classifyResolvedService(res, intent, activePkg, fullIsolation, peerTargets)
                     if (postKind != BlockKind.NONE) {
                         recordIntercept(postKind, "resolveService filtered ${res.serviceInfo?.packageName}")
                         null
@@ -223,73 +286,75 @@ internal class AccountIsolator(
                 hooked++
             }
 
-            pmClass.declaredMethods.filter { m ->
-                (m.name == "queryIntentContentProviders" || m.name == "queryIntentContentProvidersAsUser") &&
-                    m.parameterTypes.firstOrNull() == Intent::class.java
-            }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val res = chain.proceed()
-                    if (res is List<*>) {
-                        var filtered = false
-                        val kept = ArrayList<Any?>(res.size)
-                        for (item in res) {
-                            val pi = (item as? ResolveInfo)?.providerInfo
-                            if (pi != null && (pi.packageName in BROKER_PACKAGES || isBlockedBrokerAuthority(pi.authority))) {
-                                filtered = true
-                                recordIntercept(BlockKind.BROKER, "queryIntentContentProviders filtered ${pi.packageName}/${pi.authority}")
-                            } else {
-                                kept.add(item)
+            if (fullIsolation) {
+                pmClass.declaredMethods.filter { m ->
+                    (m.name == "queryIntentContentProviders" || m.name == "queryIntentContentProvidersAsUser") &&
+                        m.parameterTypes.firstOrNull() == Intent::class.java
+                }.forEach { method ->
+                    module.hook(method).intercept { chain ->
+                        val res = chain.proceed()
+                        if (res is List<*>) {
+                            var filtered = false
+                            val kept = ArrayList<Any?>(res.size)
+                            for (item in res) {
+                                val pi = (item as? ResolveInfo)?.providerInfo
+                                if (pi != null && (pi.packageName in BROKER_PACKAGES || isBlockedBrokerAuthority(pi.authority))) {
+                                    filtered = true
+                                    recordIntercept(BlockKind.BROKER, "queryIntentContentProviders filtered ${pi.packageName}/${pi.authority}")
+                                } else {
+                                    kept.add(item)
+                                }
                             }
+                            if (filtered) kept else res
+                        } else {
+                            res
                         }
-                        if (filtered) kept else res
-                    } else {
-                        res
                     }
+                    hooked++
                 }
-                hooked++
-            }
 
-            pmClass.declaredMethods.filter { m ->
-                (m.name == "resolveContentProvider" || m.name == "resolveContentProviderAsUser") &&
-                    m.parameterTypes.firstOrNull() == String::class.java
-            }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val authority = chain.getArg(0) as? String
-                    if (isBlockedBrokerAuthority(authority)) {
-                        recordIntercept(BlockKind.BROKER, "resolveContentProvider blocked $authority")
-                        return@intercept null
+                pmClass.declaredMethods.filter { m ->
+                    (m.name == "resolveContentProvider" || m.name == "resolveContentProviderAsUser") &&
+                        m.parameterTypes.firstOrNull() == String::class.java
+                }.forEach { method ->
+                    module.hook(method).intercept { chain ->
+                        val authority = chain.getArg(0) as? String
+                        if (isBlockedBrokerAuthority(authority)) {
+                            recordIntercept(BlockKind.BROKER, "resolveContentProvider blocked $authority")
+                            return@intercept null
+                        }
+                        val res = chain.proceed() as? ProviderInfo ?: return@intercept null
+                        if (res.packageName in BROKER_PACKAGES || isBlockedBrokerAuthority(res.authority)) {
+                            recordIntercept(BlockKind.BROKER, "resolveContentProvider filtered ${res.packageName}")
+                            null
+                        } else {
+                            res
+                        }
                     }
-                    val res = chain.proceed() as? ProviderInfo ?: return@intercept null
-                    if (res.packageName in BROKER_PACKAGES || isBlockedBrokerAuthority(res.authority)) {
-                        recordIntercept(BlockKind.BROKER, "resolveContentProvider filtered ${res.packageName}")
-                        null
-                    } else {
-                        res
-                    }
+                    hooked++
                 }
-                hooked++
-            }
 
-            pmClass.declaredMethods.filter { m ->
-                (m.name == "getPackageInfo" || m.name == "getPackageInfoAsUser" ||
-                    m.name == "getApplicationInfo" || m.name == "getApplicationInfoAsUser") &&
-                    (m.parameterTypes.firstOrNull() == String::class.java ||
-                        m.parameterTypes.firstOrNull() == VersionedPackage::class.java)
-            }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val arg0 = chain.getArg(0)
-                    val targetPkg = when (arg0) {
-                        is String -> arg0
-                        is VersionedPackage -> arg0.packageName
-                        else -> null
+                pmClass.declaredMethods.filter { m ->
+                    (m.name == "getPackageInfo" || m.name == "getPackageInfoAsUser" ||
+                        m.name == "getApplicationInfo" || m.name == "getApplicationInfoAsUser") &&
+                        (m.parameterTypes.firstOrNull() == String::class.java ||
+                            m.parameterTypes.firstOrNull() == VersionedPackage::class.java)
+                }.forEach { method ->
+                    module.hook(method).intercept { chain ->
+                        val arg0 = chain.getArg(0)
+                        val targetPkg = when (arg0) {
+                            is String -> arg0
+                            is VersionedPackage -> arg0.packageName
+                            else -> null
+                        }
+                        if (targetPkg != null && targetPkg in BROKER_PACKAGES) {
+                            recordIntercept(BlockKind.BROKER, "${method.name} hid broker $targetPkg")
+                            throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
+                        }
+                        chain.proceed()
                     }
-                    if (targetPkg != null && targetPkg in BROKER_PACKAGES) {
-                        recordIntercept(BlockKind.BROKER, "${method.name} hid broker $targetPkg")
-                        throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
-                    }
-                    chain.proceed()
+                    hooked++
                 }
-                hooked++
             }
 
             runCatching {
@@ -297,9 +362,21 @@ internal class AccountIsolator(
                 module.hook(getPkgsForUid).intercept { chain ->
                     val uid = chain.getArg(0) as? Int
                     val res = chain.proceed()
-                    if (uid == Process.myUid() && res is Array<*> && res.size > 1) {
-                        recordIntercept(BlockKind.SHARED_PREF, "getPackagesForUid($uid) narrowed to [$activePkg]")
-                        arrayOf(activePkg)
+                    if (uid == Process.myUid() && res is Array<*>) {
+                        if (fullIsolation && res.size > 1) {
+                            recordIntercept(BlockKind.SHARED_PREF, "getPackagesForUid($uid) narrowed to [$activePkg]")
+                            arrayOf(activePkg)
+                        } else if (!fullIsolation && peerTargets.isNotEmpty()) {
+                            val kept = res.filterIsInstance<String>().filter { it !in peerTargets }
+                            if (kept.size < res.size) {
+                                recordIntercept(BlockKind.SHARED_PREF, "getPackagesForUid($uid) excluded isolated peers")
+                                kept.toTypedArray()
+                            } else {
+                                res
+                            }
+                        } else {
+                            res
+                        }
                     } else {
                         res
                     }
@@ -313,7 +390,11 @@ internal class AccountIsolator(
         }
     }
 
-    private fun hookContextImpl(activePkg: String) {
+    private fun hookContextImpl(
+        activePkg: String,
+        fullIsolation: Boolean,
+        peerTargets: Set<String>
+    ) {
         runCatching {
             val ctxImplClass = Class.forName("android.app.ContextImpl")
             var hooked = 0
@@ -333,7 +414,7 @@ internal class AccountIsolator(
             bindTargets.forEach { method ->
                 module.hook(method).intercept { chain ->
                     val intent = chain.getArg(0) as? Intent
-                    val kind = classifyServiceIntent(intent, activePkg)
+                    val kind = classifyServiceIntent(intent, activePkg, fullIsolation, peerTargets)
                     if (kind != BlockKind.NONE) {
                         recordIntercept(kind, "${method.name} blocked ${intent?.action ?: intent?.component}")
                         false
@@ -351,11 +432,16 @@ internal class AccountIsolator(
                 module.hook(method).intercept { chain ->
                     val targetPkg = chain.getArg(0) as? String
                     if (targetPkg != null && targetPkg != activePkg) {
-                        if (targetPkg in BROKER_PACKAGES) {
+                        if (fullIsolation && targetPkg in BROKER_PACKAGES) {
                             recordIntercept(BlockKind.BROKER, "${method.name} blocked broker $targetPkg")
                             throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
                         }
-                        if (targetPkg in OFFICE_SIBLING_PACKAGES) {
+                        val blockOfficePeer = if (fullIsolation) {
+                            targetPkg in OFFICE_SIBLING_PACKAGES
+                        } else {
+                            targetPkg in peerTargets
+                        }
+                        if (blockOfficePeer) {
                             recordIntercept(BlockKind.SHARED_PREF, "${method.name} blocked sibling $targetPkg")
                             throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
                         }
@@ -420,41 +506,64 @@ internal class AccountIsolator(
         return account
     }
 
-    private fun filterAndUnwrapAccounts(accounts: Array<Account>?, accountSuffix: String): Array<Account> {
+    private fun filterAccounts(
+        accounts: Array<Account>?,
+        fullIsolation: Boolean,
+        accountSuffix: String
+    ): Array<Account> {
         if (accounts == null) return emptyArray()
         val kept = ArrayList<Account>(accounts.size)
         var changed = false
         for (acc in accounts) {
-            when {
-                acc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> {
-                    changed = true
-                    recordAccountMgrRewrite("hid external account type ${acc.type}")
-                }
-                acc.type == OFFICE_ACCOUNT_TYPE -> {
-                    if (acc.name.endsWith(accountSuffix)) {
+            if (fullIsolation) {
+                when {
+                    acc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> {
                         changed = true
-                        kept.add(unwrapIsolatedAccount(acc, accountSuffix))
-                    } else {
-                        changed = true
-                        recordAccountMgrRewrite("hid peer/shared ${OFFICE_ACCOUNT_TYPE} account")
+                        recordAccountMgrRewrite("hid external account type ${acc.type}")
                     }
+                    acc.type == OFFICE_ACCOUNT_TYPE -> {
+                        if (acc.name.endsWith(accountSuffix)) {
+                            changed = true
+                            kept.add(unwrapIsolatedAccount(acc, accountSuffix))
+                        } else {
+                            changed = true
+                            recordAccountMgrRewrite("hid peer/shared $OFFICE_ACCOUNT_TYPE account")
+                        }
+                    }
+                    else -> kept.add(acc)
                 }
-                else -> kept.add(acc)
+            } else {
+                // PEER_GUARD: keep all normal shared accounts; only hide isolated peer slots containing "@@"
+                if (acc.type == OFFICE_ACCOUNT_TYPE && acc.name.contains(ACCOUNT_SUFFIX_MARKER)) {
+                    changed = true
+                    recordAccountMgrRewrite("hid isolated peer slot in $OFFICE_ACCOUNT_TYPE")
+                } else {
+                    kept.add(acc)
+                }
             }
         }
         return if (changed) kept.toTypedArray() else accounts
     }
 
+    private class ImmediateEmptyAccountsFuture : AccountManagerFuture<Array<Account>> {
+        override fun cancel(mayInterruptIfRunning: Boolean): Boolean = false
+        override fun isCancelled(): Boolean = false
+        override fun isDone(): Boolean = true
+        override fun getResult(): Array<Account> = emptyArray()
+        override fun getResult(timeout: Long, unit: TimeUnit?): Array<Account> = emptyArray()
+    }
+
     private inner class WrappedAccountsFuture(
         private val delegate: AccountManagerFuture<Array<Account>>,
+        private val fullIsolation: Boolean,
         private val accountSuffix: String
     ) : AccountManagerFuture<Array<Account>> {
         override fun cancel(mayInterruptIfRunning: Boolean): Boolean = delegate.cancel(mayInterruptIfRunning)
         override fun isCancelled(): Boolean = delegate.isCancelled
         override fun isDone(): Boolean = delegate.isDone
-        override fun getResult(): Array<Account> = filterAndUnwrapAccounts(delegate.result, accountSuffix)
+        override fun getResult(): Array<Account> = filterAccounts(delegate.result, fullIsolation, accountSuffix)
         override fun getResult(timeout: Long, unit: TimeUnit?): Array<Account> =
-            filterAndUnwrapAccounts(delegate.getResult(timeout, unit), accountSuffix)
+            filterAccounts(delegate.getResult(timeout, unit), fullIsolation, accountSuffix)
     }
 
     private inner class WrappedSingleAccountFuture(
@@ -471,9 +580,10 @@ internal class AccountIsolator(
 
     private fun wrapAccountsFuture(
         delegate: AccountManagerFuture<Array<Account>>,
+        fullIsolation: Boolean,
         accountSuffix: String
     ): AccountManagerFuture<Array<Account>> =
-        if (delegate is WrappedAccountsFuture) delegate else WrappedAccountsFuture(delegate, accountSuffix)
+        if (delegate is WrappedAccountsFuture) delegate else WrappedAccountsFuture(delegate, fullIsolation, accountSuffix)
 
     private fun wrapSingleAccountFuture(
         delegate: AccountManagerFuture<Account>,
@@ -481,34 +591,36 @@ internal class AccountIsolator(
     ): AccountManagerFuture<Account> =
         if (delegate is WrappedSingleAccountFuture) delegate else WrappedSingleAccountFuture(delegate, accountSuffix)
 
-    private fun hookAccountManager(accountSuffix: String) {
+    private fun hookAccountManager(fullIsolation: Boolean, accountSuffix: String) {
         runCatching {
             val amClass = AccountManager::class.java
             var hooked = 0
 
-            amClass.declaredMethods.filter { m ->
-                m.name == "getAuthenticatorTypes" || m.name == "getAuthenticatorTypesAsUser"
-            }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val res = chain.proceed()
-                    if (res is Array<*>) {
-                        var filtered = false
-                        val kept = ArrayList<AuthenticatorDescription>(res.size)
-                        for (item in res) {
-                            val desc = item as? AuthenticatorDescription ?: continue
-                            if (desc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES || desc.packageName in BROKER_PACKAGES) {
-                                filtered = true
-                                recordIntercept(BlockKind.BROKER, "getAuthenticatorTypes hid ${desc.type} (${desc.packageName})")
-                            } else {
-                                kept.add(desc)
+            if (fullIsolation) {
+                amClass.declaredMethods.filter { m ->
+                    m.name == "getAuthenticatorTypes" || m.name == "getAuthenticatorTypesAsUser"
+                }.forEach { method ->
+                    module.hook(method).intercept { chain ->
+                        val res = chain.proceed()
+                        if (res is Array<*>) {
+                            var filtered = false
+                            val kept = ArrayList<AuthenticatorDescription>(res.size)
+                            for (item in res) {
+                                val desc = item as? AuthenticatorDescription ?: continue
+                                if (desc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES || desc.packageName in BROKER_PACKAGES) {
+                                    filtered = true
+                                    recordIntercept(BlockKind.BROKER, "getAuthenticatorTypes hid ${desc.type} (${desc.packageName})")
+                                } else {
+                                    kept.add(desc)
+                                }
                             }
+                            if (filtered) kept.toTypedArray() else res
+                        } else {
+                            res
                         }
-                        if (filtered) kept.toTypedArray() else res
-                    } else {
-                        res
                     }
+                    hooked++
                 }
-                hooked++
             }
 
             amClass.declaredMethods.filter { m ->
@@ -523,7 +635,7 @@ internal class AccountIsolator(
                     if (prevDepth > 0) {
                         return@intercept chain.proceed()
                     }
-                    if (firstIsString) {
+                    if (fullIsolation && firstIsString) {
                         val type = chain.getArg(0) as? String
                         if (type != null && type in BLOCKED_EXTERNAL_ACCOUNT_TYPES) {
                             recordAccountMgrRewrite("${method.name}($type) -> empty")
@@ -535,7 +647,7 @@ internal class AccountIsolator(
                         val res = chain.proceed()
                         if (res is Array<*>) {
                             @Suppress("UNCHECKED_CAST")
-                            filterAndUnwrapAccounts(res as Array<Account>, accountSuffix)
+                            filterAccounts(res as Array<Account>, fullIsolation, accountSuffix)
                         } else {
                             res
                         }
@@ -555,7 +667,7 @@ internal class AccountIsolator(
                         return@intercept chain.proceed()
                     }
                     val type = chain.getArg(1) as? String
-                    if (type != null && type in BLOCKED_EXTERNAL_ACCOUNT_TYPES) {
+                    if (fullIsolation && type != null && type in BLOCKED_EXTERNAL_ACCOUNT_TYPES) {
                         recordAccountMgrRewrite("getAccountsAndVisibilityForPackage($type) -> empty")
                         return@intercept emptyMap<Account, Int>()
                     }
@@ -567,18 +679,27 @@ internal class AccountIsolator(
                             var changed = false
                             for ((k, v) in res) {
                                 val acc = k as? Account ?: continue
-                                when {
-                                    acc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> {
-                                        changed = true
-                                        recordAccountMgrRewrite("hid external account in visibility map: ${acc.type}")
-                                    }
-                                    acc.type == OFFICE_ACCOUNT_TYPE -> {
-                                        changed = true
-                                        if (acc.name.endsWith(accountSuffix)) {
-                                            kept[unwrapIsolatedAccount(acc, accountSuffix)] = v
+                                if (fullIsolation) {
+                                    when {
+                                        acc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> {
+                                            changed = true
+                                            recordAccountMgrRewrite("hid external account in visibility map: ${acc.type}")
                                         }
+                                        acc.type == OFFICE_ACCOUNT_TYPE -> {
+                                            changed = true
+                                            if (acc.name.endsWith(accountSuffix)) {
+                                                kept[unwrapIsolatedAccount(acc, accountSuffix)] = v
+                                            }
+                                        }
+                                        else -> kept[acc] = v
                                     }
-                                    else -> kept[acc] = v
+                                } else {
+                                    if (acc.type == OFFICE_ACCOUNT_TYPE && acc.name.contains(ACCOUNT_SUFFIX_MARKER)) {
+                                        changed = true
+                                        recordAccountMgrRewrite("hid isolated peer slot in visibility map")
+                                    } else {
+                                        kept[acc] = v
+                                    }
                                 }
                             }
                             if (changed) kept else res
@@ -599,44 +720,57 @@ internal class AccountIsolator(
                     m.parameterTypes[2] == AccountManagerCallback::class.java
             }.forEach { method ->
                 module.hook(method).intercept { chain ->
+                    val type = chain.getArg(0) as? String
                     val newArgs = chain.args.toTypedArray()
                     @Suppress("UNCHECKED_CAST")
                     val origCb = newArgs[2] as? AccountManagerCallback<Array<Account>>
+                    if (fullIsolation && type != null && type in BLOCKED_EXTERNAL_ACCOUNT_TYPES) {
+                        recordAccountMgrRewrite("getAccountsByTypeAndFeatures($type) short-circuited")
+                        val emptyFuture = ImmediateEmptyAccountsFuture()
+                        if (origCb != null) {
+                            val handler = if (newArgs.size >= 4) newArgs[3] as? Handler else null
+                            val postHandler = handler ?: Handler(Looper.getMainLooper())
+                            postHandler.post { origCb.run(emptyFuture) }
+                        }
+                        return@intercept emptyFuture
+                    }
                     if (origCb != null) {
                         newArgs[2] = AccountManagerCallback<Array<Account>> { future ->
-                            origCb.run(wrapAccountsFuture(future, accountSuffix))
+                            origCb.run(wrapAccountsFuture(future, fullIsolation, accountSuffix))
                         }
                     }
                     val res = chain.proceed(newArgs)
                     @Suppress("UNCHECKED_CAST")
                     val future = res as? AccountManagerFuture<Array<Account>>
-                    if (future != null) wrapAccountsFuture(future, accountSuffix) else res
+                    if (future != null) wrapAccountsFuture(future, fullIsolation, accountSuffix) else res
                 }
                 hooked++
             }
 
-            amClass.declaredMethods.filter { m ->
-                m.name in ACCOUNT_FIRST_ARG_METHODS &&
-                    m.parameterTypes.firstOrNull() == Account::class.java
-            }.forEach { method ->
-                hookAccountFirstArgMethod(method, accountSuffix)
-                hooked++
-            }
+            if (fullIsolation) {
+                amClass.declaredMethods.filter { m ->
+                    m.name in ACCOUNT_FIRST_ARG_METHODS &&
+                        m.parameterTypes.firstOrNull() == Account::class.java
+                }.forEach { method ->
+                    hookAccountFirstArgMethod(method, accountSuffix)
+                    hooked++
+                }
 
-            amClass.declaredMethods.filter { m ->
-                m.name == "invalidateAuthToken" &&
-                    m.parameterTypes.firstOrNull() == String::class.java
-            }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val type = chain.getArg(0) as? String
-                    if (type != null && type in BLOCKED_EXTERNAL_ACCOUNT_TYPES) {
-                        recordAccountMgrRewrite("invalidateAuthToken($type) ignored")
-                        null
-                    } else {
-                        chain.proceed()
+                amClass.declaredMethods.filter { m ->
+                    m.name == "invalidateAuthToken" &&
+                        m.parameterTypes.firstOrNull() == String::class.java
+                }.forEach { method ->
+                    module.hook(method).intercept { chain ->
+                        val type = chain.getArg(0) as? String
+                        if (type != null && type in BLOCKED_EXTERNAL_ACCOUNT_TYPES) {
+                            recordAccountMgrRewrite("invalidateAuthToken($type) ignored")
+                            null
+                        } else {
+                            chain.proceed()
+                        }
                     }
+                    hooked++
                 }
-                hooked++
             }
 
             amClass.declaredMethods.filter { m ->
@@ -654,7 +788,7 @@ internal class AccountIsolator(
                     val wrapper = synchronized(listenerLock) {
                         listenerWrappers.getOrPut(origListener) {
                             val w = OnAccountsUpdateListener { accounts ->
-                                origListener.onAccountsUpdated(filterAndUnwrapAccounts(accounts, accountSuffix))
+                                origListener.onAccountsUpdated(filterAccounts(accounts, fullIsolation, accountSuffix))
                             }
                             wrapperSet.add(w)
                             w
@@ -662,7 +796,7 @@ internal class AccountIsolator(
                     }
                     val newArgs = chain.args.toTypedArray()
                     newArgs[0] = wrapper
-                    if (hasTypesArg) {
+                    if (fullIsolation && hasTypesArg) {
                         @Suppress("UNCHECKED_CAST")
                         val types = newArgs[3] as? Array<String>
                         if (types != null) {

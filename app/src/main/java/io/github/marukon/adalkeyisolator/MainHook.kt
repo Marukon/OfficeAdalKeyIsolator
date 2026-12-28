@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -47,7 +48,10 @@ class MainHook : XposedModule() {
     private var lastError: String? = null
 
     @Volatile
-    private var accountIsolationEnabled: Boolean = false
+    private var isolationMode: AccountIsolator.Mode = AccountIsolator.Mode.OFF
+
+    @Volatile
+    private var isolatedPeersSignature: String = ""
 
     private val accountIsolator: AccountIsolator by lazy {
         AccountIsolator(
@@ -58,12 +62,11 @@ class MainHook : XposedModule() {
         )
     }
 
-    private fun readAccountIsolationEnabled(): Boolean = runCatching {
-        getRemotePreferences(PREF_MODULE_CONFIG)
-            .getBoolean(KEY_ACCOUNT_ISOLATION_ENABLED, false)
+    private fun readIsolatedPackages(): Set<String> = runCatching {
+        resolveIsolatedPackages(getRemotePreferences(PREF_MODULE_CONFIG))
     }.onFailure {
         logBoth(Log.WARN, "Failed to read remote preferences: ${it.message}", it)
-    }.getOrDefault(false)
+    }.getOrDefault(emptySet())
 
     override fun onPackageReady(param: PackageReadyParam) {
         super.onPackageReady(param)
@@ -78,9 +81,12 @@ class MainHook : XposedModule() {
 
         if (param.isFirstPackage && bootHooked.compareAndSet(false, true)) {
             hookAndroidKeyStore(isolatedAlias)
-            accountIsolationEnabled = readAccountIsolationEnabled()
-            if (accountIsolationEnabled) {
-                accountIsolator.installSystemHooks(activePkg)
+            val isolatedPackages = readIsolatedPackages()
+            val mode = computeIsolationMode(activePkg, isolatedPackages)
+            isolationMode = mode
+            isolatedPeersSignature = formatPeerSignature(isolatedPackages)
+            if (mode != AccountIsolator.Mode.OFF) {
+                accountIsolator.installSystemHooks(activePkg, mode, isolatedPackages)
             }
         }
         if (appHooked.compareAndSet(false, true)) {
@@ -173,6 +179,7 @@ class MainHook : XposedModule() {
         } else {
             msalHookLabels.sorted().joinToString(", ")
         }
+        val isoActive = isolationMode != AccountIsolator.Mode.OFF
         return Bundle().apply {
             putInt(StatusProvider.KEY_BOOT_HOOK_COUNT, bootHookCount.get())
             putInt(StatusProvider.KEY_MSAL_HOOK_COUNT, msalHookCount.get())
@@ -181,18 +188,23 @@ class MainHook : XposedModule() {
             putString(StatusProvider.KEY_VERSION_NAME, cachedVersionName)
             putString(StatusProvider.KEY_HOOK_DETAILS, "KeyStore=${bootHookCount.get()} | MSAL=[$msalSummary]")
             putString(StatusProvider.KEY_ERROR, lastError.orEmpty())
-            putBoolean(StatusProvider.KEY_ACCOUNT_ISOLATION_ENABLED, accountIsolationEnabled)
+            putBoolean(
+                StatusProvider.KEY_ACCOUNT_ISOLATION_ENABLED,
+                isolationMode == AccountIsolator.Mode.FULL_ISOLATION
+            )
+            putString(StatusProvider.KEY_ISOLATION_MODE, isolationMode.wireValue)
+            putString(StatusProvider.KEY_ISOLATED_PEERS_SIGNATURE, isolatedPeersSignature)
             putInt(
                 StatusProvider.KEY_SSO_HOOK_COUNT,
-                if (accountIsolationEnabled) accountIsolator.hookCount.get() else 0
+                if (isoActive) accountIsolator.hookCount.get() else 0
             )
             putInt(
                 StatusProvider.KEY_SSO_BLOCK_COUNT,
-                if (accountIsolationEnabled) accountIsolator.totalIntercepts() else 0
+                if (isoActive) accountIsolator.totalIntercepts() else 0
             )
             putString(
                 StatusProvider.KEY_SSO_DETAILS,
-                if (accountIsolationEnabled) accountIsolator.summaryString() else ""
+                if (isoActive) accountIsolator.summaryString() else ""
             )
         }
     }
@@ -358,8 +370,8 @@ class MainHook : XposedModule() {
             logBoth(Log.INFO, "Hooked $count MSAL KeyProvider entry points for $pkg -> $isolatedAlias")
         }
 
-        if (accountIsolationEnabled) {
-            accountIsolator.installAppHooks(pkg, classLoader)
+        if (isolationMode != AccountIsolator.Mode.OFF) {
+            accountIsolator.installAppHooks(pkg, isolationMode, classLoader)
         }
     }
 
@@ -380,6 +392,28 @@ class MainHook : XposedModule() {
         const val ACTION_PING = "io.github.marukon.adalkeyisolator.ACTION_PING"
         const val PREF_MODULE_CONFIG = "module_config"
         const val KEY_ACCOUNT_ISOLATION_ENABLED = "account_isolation_enabled"
+        const val KEY_ISOLATED_PACKAGES = "isolated_packages"
+
+        fun resolveIsolatedPackages(prefs: SharedPreferences): Set<String> {
+            return if (prefs.contains(KEY_ISOLATED_PACKAGES)) {
+                prefs.getStringSet(KEY_ISOLATED_PACKAGES, emptySet())
+                    ?.filterTo(LinkedHashSet()) { it in StatusProvider.TARGET_PACKAGE_SET }
+                    .orEmpty()
+            } else if (prefs.getBoolean(KEY_ACCOUNT_ISOLATION_ENABLED, false)) {
+                StatusProvider.TARGET_PACKAGE_SET
+            } else {
+                emptySet()
+            }
+        }
+
+        internal fun computeIsolationMode(pkg: String, isolatedPackages: Set<String>): AccountIsolator.Mode = when {
+            pkg in isolatedPackages -> AccountIsolator.Mode.FULL_ISOLATION
+            isolatedPackages.isNotEmpty() -> AccountIsolator.Mode.PEER_GUARD
+            else -> AccountIsolator.Mode.OFF
+        }
+
+        fun formatPeerSignature(isolatedPackages: Set<String>): String =
+            isolatedPackages.sorted().joinToString(",")
 
         private const val CLS_PROVIDER_FACTORY =
             "com.microsoft.identity.common.crypto.KeyStoreBackedSecretKeyProviderFactory"

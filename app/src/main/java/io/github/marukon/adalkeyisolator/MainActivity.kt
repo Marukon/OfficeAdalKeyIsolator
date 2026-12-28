@@ -7,17 +7,26 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.transition.TransitionManager
 import android.view.LayoutInflater
 import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.ColorRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -31,19 +40,30 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var llRootContent: LinearLayout
     private lateinit var tvVersionBadge: TextView
+    private lateinit var btnRefresh: MaterialButton
+    private lateinit var flHeroIconBg: FrameLayout
+    private lateinit var ivHeroIcon: ImageView
     private lateinit var tvStatus: TextView
     private lateinit var tvHookSummary: TextView
-    private lateinit var btnRefresh: MaterialButton
+    private lateinit var tvStatVerified: TextView
+    private lateinit var tvStatIsolated: TextView
+    private lateinit var tvStatActivity: TextView
     private lateinit var btnRequestScope: MaterialButton
-    private lateinit var tvAccountIsolationBadge: TextView
-    private lateinit var swAccountIsolation: MaterialSwitch
+    private lateinit var cardRestartBanner: MaterialCardView
+    private lateinit var tvRestartBannerTitle: TextView
+    private lateinit var btnPresetAllShared: MaterialButton
+    private lateinit var btnPresetAllIsolated: MaterialButton
     private lateinit var llInstalledList: LinearLayout
     private lateinit var tvNoInstalled: TextView
     private lateinit var cardUninstalled: MaterialCardView
     private lateinit var tvUninstalledHeader: TextView
-    private lateinit var tvUninstalledChevron: TextView
+    private lateinit var ivUninstalledChevron: ImageView
     private lateinit var tvUninstalledBody: TextView
+    private lateinit var cardGuide: MaterialCardView
+    private lateinit var ivGuideChevron: ImageView
+    private lateinit var tvGuideBody: TextView
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -51,18 +71,18 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var xposedService: XposedService? = null
 
-    private var accountIsolationEnabled = false
-    private var updatingIsolationSwitch = false
-
+    private val isolatedPackages = LinkedHashSet<String>()
     private var compatCache: Map<String, CompatCheckResult> = emptyMap()
     private val expandedPackages = mutableSetOf<String>()
     private var uninstalledExpanded = false
+    private var guideExpanded = false
     private var skipNextResumeRefresh = false
 
     data class CompatCheckResult(
         val installed: Boolean,
         val uid: Int = -1,
         val versionName: String = "",
+        val appIcon: Drawable? = null,
         val matchedItems: Int = 0,
         val totalItems: Int = 4,
         val variantLabel: String = "",
@@ -70,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private enum class HealthState {
+        ISOLATED_OK,
         FULL_SUCCESS,
         READY,
         WARN,
@@ -79,68 +100,69 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
+        llRootContent = findViewById(R.id.llRootContent)
         tvVersionBadge = findViewById(R.id.tvVersionBadge)
+        btnRefresh = findViewById(R.id.btnRefresh)
+        flHeroIconBg = findViewById(R.id.flHeroIconBg)
+        ivHeroIcon = findViewById(R.id.ivHeroIcon)
         tvStatus = findViewById(R.id.tvStatus)
         tvHookSummary = findViewById(R.id.tvHookSummary)
-        btnRefresh = findViewById(R.id.btnRefresh)
+        tvStatVerified = findViewById(R.id.tvStatVerified)
+        tvStatIsolated = findViewById(R.id.tvStatIsolated)
+        tvStatActivity = findViewById(R.id.tvStatActivity)
         btnRequestScope = findViewById(R.id.btnRequestScope)
-        tvAccountIsolationBadge = findViewById(R.id.tvAccountIsolationBadge)
-        swAccountIsolation = findViewById(R.id.swAccountIsolation)
+        cardRestartBanner = findViewById(R.id.cardRestartBanner)
+        tvRestartBannerTitle = findViewById(R.id.tvRestartBannerTitle)
+        btnPresetAllShared = findViewById(R.id.btnPresetAllShared)
+        btnPresetAllIsolated = findViewById(R.id.btnPresetAllIsolated)
         llInstalledList = findViewById(R.id.llInstalledList)
         tvNoInstalled = findViewById(R.id.tvNoInstalled)
         cardUninstalled = findViewById(R.id.cardUninstalled)
         tvUninstalledHeader = findViewById(R.id.tvUninstalledHeader)
-        tvUninstalledChevron = findViewById(R.id.tvUninstalledChevron)
+        ivUninstalledChevron = findViewById(R.id.ivUninstalledChevron)
         tvUninstalledBody = findViewById(R.id.tvUninstalledBody)
+        cardGuide = findViewById(R.id.cardGuide)
+        ivGuideChevron = findViewById(R.id.ivGuideChevron)
+        tvGuideBody = findViewById(R.id.tvGuideBody)
+
+        applySystemBarInsets()
 
         tvVersionBadge.text = "v${BuildConfig.VERSION_NAME}"
-        tintPill(tvVersionBadge, R.color.status_idle_bg, R.color.status_idle_fg)
-        renderAccountIsolationSwitch(connected = false, enabled = false)
+        tintPill(tvVersionBadge, R.color.surface_tonal, R.color.text_secondary)
 
         btnRefresh.setOnClickListener { refreshAll(pingRunning = true) }
         btnRequestScope.setOnClickListener { requestMissingScopes() }
-        swAccountIsolation.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingIsolationSwitch) return@setOnCheckedChangeListener
-            val service = xposedService
-            if (service == null) {
-                renderAccountIsolationSwitch(connected = false, enabled = false)
-                return@setOnCheckedChangeListener
-            }
-            val saved = runCatching {
-                service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
-                    .edit()
-                    .putBoolean(MainHook.KEY_ACCOUNT_ISOLATION_ENABLED, isChecked)
-                    .apply()
-                true
-            }.getOrDefault(false)
-            if (saved) {
-                accountIsolationEnabled = isChecked
-                renderAccountIsolationSwitch(connected = true, enabled = isChecked)
-                Toast.makeText(this, R.string.toast_account_isolation_restart, Toast.LENGTH_LONG).show()
-                renderCards()
-            } else {
-                renderAccountIsolationSwitch(connected = true, enabled = accountIsolationEnabled)
-                Toast.makeText(this, R.string.toast_account_isolation_save_failed, Toast.LENGTH_SHORT).show()
-            }
-        }
+        btnPresetAllShared.setOnClickListener { applyPreset(isolateAll = false) }
+        btnPresetAllIsolated.setOnClickListener { applyPreset(isolateAll = true) }
+
         cardUninstalled.setOnClickListener {
+            TransitionManager.beginDelayedTransition(llRootContent)
             uninstalledExpanded = !uninstalledExpanded
             tvUninstalledBody.visibility = if (uninstalledExpanded) View.VISIBLE else View.GONE
-            tvUninstalledChevron.text = if (uninstalledExpanded) "▴" else "▾"
+            ivUninstalledChevron.animate().rotation(if (uninstalledExpanded) 180f else 0f).setDuration(180).start()
+        }
+
+        cardGuide.setOnClickListener {
+            TransitionManager.beginDelayedTransition(llRootContent)
+            guideExpanded = !guideExpanded
+            tvGuideBody.visibility = if (guideExpanded) View.VISIBLE else View.GONE
+            ivGuideChevron.animate().rotation(if (guideExpanded) 180f else 0f).setDuration(180).start()
         }
 
         XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
             override fun onServiceBind(service: XposedService) {
                 xposedService = service
                 val loaded = runCatching {
-                    service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
-                        .getBoolean(MainHook.KEY_ACCOUNT_ISOLATION_ENABLED, false)
-                }.getOrDefault(false)
-                accountIsolationEnabled = loaded
+                    MainHook.resolveIsolatedPackages(
+                        service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
+                    )
+                }.getOrDefault(emptySet())
                 runOnUiThread {
-                    renderAccountIsolationSwitch(connected = true, enabled = loaded)
+                    isolatedPackages.clear()
+                    isolatedPackages.addAll(loaded)
                     updateHeaderStatus(service)
                     refreshAll(pingRunning = true)
                 }
@@ -149,7 +171,6 @@ class MainActivity : AppCompatActivity() {
             override fun onServiceDied(service: XposedService) {
                 xposedService = null
                 runOnUiThread {
-                    renderAccountIsolationSwitch(connected = false, enabled = accountIsolationEnabled)
                     showDisconnected()
                     renderCards()
                 }
@@ -160,24 +181,20 @@ class MainActivity : AppCompatActivity() {
         refreshAll(pingRunning = true)
     }
 
-    private fun renderAccountIsolationSwitch(connected: Boolean, enabled: Boolean) {
-        updatingIsolationSwitch = true
-        swAccountIsolation.isEnabled = connected
-        swAccountIsolation.isChecked = enabled
-        updatingIsolationSwitch = false
-        when {
-            !connected -> {
-                tvAccountIsolationBadge.setText(R.string.account_isolation_disconnected)
-                tintPill(tvAccountIsolationBadge, R.color.status_idle_bg, R.color.status_idle_fg)
-            }
-            enabled -> {
-                tvAccountIsolationBadge.setText(R.string.account_isolation_on)
-                tintPill(tvAccountIsolationBadge, R.color.status_ok_bg, R.color.status_ok_fg)
-            }
-            else -> {
-                tvAccountIsolationBadge.setText(R.string.account_isolation_off)
-                tintPill(tvAccountIsolationBadge, R.color.status_idle_bg, R.color.status_idle_fg)
-            }
+    private fun applySystemBarInsets() {
+        val baseLeft = llRootContent.paddingLeft
+        val baseTop = llRootContent.paddingTop
+        val baseRight = llRootContent.paddingRight
+        val baseBottom = llRootContent.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(llRootContent) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(
+                baseLeft + bars.left,
+                baseTop + bars.top,
+                baseRight + bars.right,
+                baseBottom + bars.bottom
+            )
+            insets
         }
     }
 
@@ -198,6 +215,53 @@ class MainActivity : AppCompatActivity() {
     private fun installedTargetPackages(): List<Pair<String, String>> =
         TARGET_PACKAGES.filter { (pkg, _) -> compatCache[pkg]?.installed == true }
 
+    private fun applyPreset(isolateAll: Boolean) {
+        val service = xposedService
+        if (service == null) {
+            Toast.makeText(this, R.string.toast_connect_lsp_first, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val targetSet = if (isolateAll) {
+            installedTargetPackages().mapTo(LinkedHashSet()) { it.first }
+        } else {
+            emptySet()
+        }
+        if (targetSet == isolatedPackages) return
+        persistIsolatedPackages(service, targetSet)
+    }
+
+    private fun setPackageIsolated(pkg: String, isolated: Boolean): Boolean {
+        val service = xposedService
+        if (service == null) {
+            Toast.makeText(this, R.string.toast_connect_lsp_first, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val next = LinkedHashSet(isolatedPackages)
+        if (isolated) next.add(pkg) else next.remove(pkg)
+        return persistIsolatedPackages(service, next)
+    }
+
+    private fun persistIsolatedPackages(service: XposedService, next: Set<String>): Boolean {
+        val saved = runCatching {
+            service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
+                .edit()
+                .putStringSet(MainHook.KEY_ISOLATED_PACKAGES, HashSet(next))
+                .putBoolean(MainHook.KEY_ACCOUNT_ISOLATION_ENABLED, next.isNotEmpty())
+                .apply()
+            true
+        }.getOrDefault(false)
+        return if (saved) {
+            isolatedPackages.clear()
+            isolatedPackages.addAll(next)
+            Toast.makeText(this, R.string.toast_isolation_saved_restart, Toast.LENGTH_LONG).show()
+            renderCards()
+            true
+        } else {
+            Toast.makeText(this, R.string.toast_isolation_save_failed, Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+
     private fun updateHeaderStatus(service: XposedService) {
         val scope = runCatching { service.scope }.getOrDefault(emptyList())
         val installed = installedTargetPackages()
@@ -205,16 +269,15 @@ class MainActivity : AppCompatActivity() {
 
         if (compatCache.isEmpty()) {
             tvStatus.text = getString(R.string.status_checking)
-            tvStatus.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            btnRequestScope.isEnabled = false
+            tintHeroIcon(R.color.surface_tonal, R.color.text_muted)
+            btnRequestScope.visibility = View.GONE
             return
         }
 
         if (installed.isEmpty()) {
             tvStatus.text = getString(R.string.status_connected_none, service.apiVersion)
-            tvStatus.setTextColor(ContextCompat.getColor(this, R.color.status_ready_fg))
-            btnRequestScope.text = getString(R.string.btn_request_scope)
-            btnRequestScope.isEnabled = false
+            tintHeroIcon(R.color.status_ready_bg, R.color.status_ready_fg)
+            btnRequestScope.visibility = View.GONE
             return
         }
 
@@ -225,23 +288,26 @@ class MainActivity : AppCompatActivity() {
             installed.size
         )
         val hasMissing = enabledInstalled < installed.size
-        tvStatus.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (hasMissing) R.color.status_warn_fg else R.color.status_ok_fg
-            )
-        )
-        btnRequestScope.text = getString(
-            if (hasMissing) R.string.btn_request_scope else R.string.btn_scope_all_done
-        )
-        btnRequestScope.isEnabled = hasMissing
+        if (hasMissing) {
+            tintHeroIcon(R.color.status_warn_bg, R.color.status_warn_fg)
+            btnRequestScope.visibility = View.VISIBLE
+            btnRequestScope.isEnabled = true
+        } else {
+            tintHeroIcon(R.color.status_ok_bg, R.color.status_ok_fg)
+            btnRequestScope.visibility = View.GONE
+        }
     }
 
     private fun showDisconnected() {
         tvStatus.text = getString(R.string.status_disconnected)
-        tvStatus.setTextColor(ContextCompat.getColor(this, R.color.status_warn_fg))
-        btnRequestScope.text = getString(R.string.btn_request_scope)
-        btnRequestScope.isEnabled = false
+        tvHookSummary.text = getString(R.string.status_disconnected_sub)
+        tintHeroIcon(R.color.status_warn_bg, R.color.status_warn_fg)
+        btnRequestScope.visibility = View.GONE
+    }
+
+    private fun tintHeroIcon(@ColorRes bgRes: Int, @ColorRes fgRes: Int) {
+        flHeroIconBg.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, bgRes))
+        ivHeroIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, fgRes))
     }
 
     private fun requestMissingScopes() {
@@ -326,6 +392,7 @@ class MainActivity : AppCompatActivity() {
             null
         }
         val versionName = pkgInfo?.versionName.orEmpty()
+        val appIcon = runCatching { pm.getApplicationIcon(appInfo) }.getOrNull()
 
         val targetCtx = runCatching {
             createPackageContext(
@@ -338,6 +405,7 @@ class MainActivity : AppCompatActivity() {
             installed = true,
             uid = appInfo.uid,
             versionName = versionName,
+            appIcon = appIcon,
             matchedItems = 0,
             totalItems = 4,
             missingDetails = listOf("无法加载目标 ClassLoader (createPackageContext 返回空)")
@@ -399,7 +467,7 @@ class MainActivity : AppCompatActivity() {
 
         val variantLabel = when {
             matched < 4 -> "兼容检测不完整 ($matched/4)"
-            usedR8Fallback -> "R8 精简签名 (Factory/ctor 已内联，由 getAlias + KeyStore 拦截)"
+            usedR8Fallback -> "R8 精简签名 (getAlias + KeyStore)"
             else -> "标准 MSAL 签名 (Factory + Ctor + getAlias)"
         }
 
@@ -407,6 +475,7 @@ class MainActivity : AppCompatActivity() {
             installed = true,
             uid = appInfo.uid,
             versionName = versionName,
+            appIcon = appIcon,
             matchedItems = matched,
             totalItems = 4,
             variantLabel = variantLabel,
@@ -453,9 +522,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val canToggle = service != null && installedList.isNotEmpty()
+        btnPresetAllShared.isEnabled = canToggle && isolatedPackages.isNotEmpty()
+        btnPresetAllIsolated.isEnabled = canToggle && installedList.any { (pkg, _) -> pkg !in isolatedPackages }
+
+        val expectedPeerSig = MainHook.formatPeerSignature(isolatedPackages)
         var fullSuccessCount = 0
         var totalRewrites = 0
         var totalSsoBlocks = 0
+        var pendingRestartCount = 0
 
         for ((pkg, label) in installedList) {
             val compat = compatCache[pkg] ?: continue
@@ -472,109 +547,143 @@ class MainActivity : AppCompatActivity() {
             val reportedVer = statusPrefs.getString("${pkg}_version", "").orEmpty()
             val hookDetails = statusPrefs.getString("${pkg}_hook_details", "").orEmpty()
             val err = statusPrefs.getString("${pkg}_error", "").orEmpty()
-            val reportedIsoEnabled = statusPrefs.getBoolean("${pkg}_account_isolation_enabled", false)
+            val reportedIsoMode = statusPrefs.getString("${pkg}_isolation_mode", "").orEmpty().ifEmpty {
+                if (statusPrefs.getBoolean("${pkg}_account_isolation_enabled", false)) "isolated" else "off"
+            }
+            val reportedPeersSig = statusPrefs.getString("${pkg}_isolated_peers_sig", "").orEmpty()
             val ssoHooks = statusPrefs.getInt("${pkg}_sso_hooks", 0)
             val ssoBlocks = statusPrefs.getInt("${pkg}_sso_blocks", 0)
             val ssoDetails = statusPrefs.getString("${pkg}_sso_details", "").orEmpty()
+
+            val expectedMode = MainHook.computeIsolationMode(pkg, isolatedPackages)
+            val isConfiguredIsolated = pkg in isolatedPackages
             val verMismatch = hasReceipt && reportedVer.isNotEmpty() && compat.versionName.isNotEmpty() && reportedVer != compat.versionName
-            val isoMismatch = service != null && procTargets.isNotEmpty() && hasReceipt && !verMismatch && reportedIsoEnabled != accountIsolationEnabled
+            val modeMismatch = reportedIsoMode != expectedMode.wireValue ||
+                (expectedMode == AccountIsolator.Mode.PEER_GUARD && reportedPeersSig != expectedPeerSig)
+            val isoMismatch = service != null && procTargets.isNotEmpty() && hasReceipt && !verMismatch && modeMismatch
+
             if (hasReceipt && !verMismatch) {
                 totalRewrites += rewrites
-                if (reportedIsoEnabled) totalSsoBlocks += ssoBlocks
+                if (reportedIsoMode != "off") totalSsoBlocks += ssoBlocks
+            }
+            if (isoMismatch || (procTargets.isNotEmpty() && verMismatch)) {
+                pendingRestartCount++
             }
 
             val receiptOk = hasReceipt && err.isEmpty() && !verMismatch && bootHooks > 0 && msalHooks > 0
             val compatOk = compat.matchedItems == compat.totalItems
+            val shortVer = compat.versionName.ifEmpty { "?" }
 
             val (state, badgeText, summarySub) = when {
                 service == null -> Triple(
                     HealthState.DISCONNECTED,
                     "未连接 LSP",
-                    "v${compat.versionName.ifEmpty { "?" }} · 请在 LSPosed 中启用模块"
+                    "v$shortVer · 请在 LSPosed 中启用模块"
                 )
                 err.isNotEmpty() -> Triple(
                     HealthState.ERROR,
-                    "✗ Hook 报错",
-                    "v${compat.versionName} · 点击展开并复制错误信息"
+                    "Hook 报错",
+                    "v$shortVer · 点击展开查看报错"
                 )
                 !inScope -> Triple(
                     HealthState.WARN,
-                    "✗ 未勾选作用域",
-                    "v${compat.versionName} · 点击顶部「勾选缺失作用域」"
+                    "未勾选作用域",
+                    "v$shortVer · 请点击上方补齐作用域"
                 )
                 !compatOk -> Triple(
                     HealthState.ERROR,
-                    "⚠ 兼容 ${compat.matchedItems}/${compat.totalItems}",
-                    "v${compat.versionName} · 部分签名缺失，点击复制诊断"
+                    "兼容 ${compat.matchedItems}/${compat.totalItems}",
+                    "v$shortVer · 部分签名缺失"
                 )
                 verMismatch -> Triple(
                     HealthState.WARN,
-                    "⚠ 需重启刷新",
-                    "v${compat.versionName} · 回执属于旧版 $reportedVer"
+                    "需重启刷新",
+                    "v$shortVer · 回执属于旧版 $reportedVer"
                 )
                 isoMismatch -> Triple(
                     HealthState.WARN,
-                    "⚠ 需重启生效",
-                    "v${compat.versionName} · 独立账户隔离设置已变更，请强行停止后重启"
+                    "需重启生效",
+                    "v$shortVer · 策略变更为「${modeDisplayLabel(expectedMode)}」，请强行停止重启"
                 )
                 procTargets.isNotEmpty() && receiptOk -> {
                     fullSuccessCount++
                     val pidStr = procTargets.joinToString(",") { it.pid.toString() }
-                    val sub = if (reportedIsoEnabled) {
-                        "v${compat.versionName} · PID $pidStr · 密钥 $rewrites · 隔离 $ssoBlocks"
-                    } else {
-                        "v${compat.versionName} · PID $pidStr · 已改写 $rewrites 次"
+                    when (reportedIsoMode) {
+                        "isolated" -> Triple(
+                            HealthState.ISOLATED_OK,
+                            "独立账户",
+                            "v$shortVer · PID $pidStr · 密钥 $rewrites · 拦截 $ssoBlocks"
+                        )
+                        "peer_guard" -> Triple(
+                            HealthState.FULL_SUCCESS,
+                            "共享 · 防串号",
+                            "v$shortVer · PID $pidStr · 密钥 $rewrites · 隔离 $ssoBlocks"
+                        )
+                        else -> Triple(
+                            HealthState.FULL_SUCCESS,
+                            "共享账户",
+                            "v$shortVer · PID $pidStr · 密钥改写 $rewrites 次"
+                        )
                     }
-                    Triple(
-                        HealthState.FULL_SUCCESS,
-                        if (reportedIsoEnabled) "✓ 密钥+账户隔离" else "✓ Hook 成功",
-                        sub
-                    )
                 }
                 procTargets.isNotEmpty() && hasReceipt && bootHooks > 0 && msalHooks == 0 -> Triple(
                     HealthState.WARN,
-                    "● 仅底层生效",
-                    "v${compat.versionName} · KeyStore $bootHooks 处 (MSAL 0 处)"
+                    "仅底层生效",
+                    "v$shortVer · KeyStore $bootHooks (MSAL 0)"
                 )
                 procTargets.isNotEmpty() -> Triple(
                     HealthState.READY,
-                    "○ 待回执",
-                    "v${compat.versionName} · 已注入 PID ${procTargets.first().pid}，点刷新探测"
+                    "等待回执",
+                    "v$shortVer · PID ${procTargets.first().pid} · 点击刷新探测"
                 )
                 receiptOk -> {
                     fullSuccessCount++
                     Triple(
-                        HealthState.READY,
-                        "✓ 已验证就绪",
-                        "v${compat.versionName} · 未运行 (上次改写 $rewrites 次)"
+                        if (isConfiguredIsolated) HealthState.ISOLATED_OK else HealthState.READY,
+                        if (isConfiguredIsolated) "独立账户 · 就绪" else "共享账户 · 就绪",
+                        "v$shortVer · 未运行 · 上次改写 $rewrites 次"
                     )
                 }
                 else -> Triple(
                     HealthState.READY,
-                    "○ 已勾选就绪",
-                    "v${compat.versionName} · 打开一次 $label 即可验证"
+                    if (isConfiguredIsolated) "独立账户 · 待启动" else "已勾选就绪",
+                    "v$shortVer · 打开一次即可验证"
                 )
             }
 
             val card = inflater.inflate(R.layout.item_target_card, llInstalledList, false) as MaterialCardView
-            val vDot = card.findViewById<View>(R.id.vDot)
+            val ivAppIcon = card.findViewById<ImageView>(R.id.ivAppIcon)
             val tvAppName = card.findViewById<TextView>(R.id.tvAppName)
+            val ivChevron = card.findViewById<ImageView>(R.id.ivChevron)
+            val vDot = card.findViewById<View>(R.id.vDot)
             val tvBadge = card.findViewById<TextView>(R.id.tvBadge)
-            val tvChevron = card.findViewById<TextView>(R.id.tvChevron)
             val tvSummarySub = card.findViewById<TextView>(R.id.tvSummarySub)
+            val llSwitchContainer = card.findViewById<LinearLayout>(R.id.llSwitchContainer)
+            val swIsolateApp = card.findViewById<MaterialSwitch>(R.id.swIsolateApp)
+            val tvSwitchLabel = card.findViewById<TextView>(R.id.tvSwitchLabel)
             val llDetails = card.findViewById<LinearLayout>(R.id.llDetails)
+            val tvChipCompat = card.findViewById<TextView>(R.id.tvChipCompat)
+            val tvChipKey = card.findViewById<TextView>(R.id.tvChipKey)
+            val tvChipSso = card.findViewById<TextView>(R.id.tvChipSso)
             val tvDetailMeta = card.findViewById<TextView>(R.id.tvDetailMeta)
             val llErrorBox = card.findViewById<LinearLayout>(R.id.llErrorBox)
             val tvErrorTitle = card.findViewById<TextView>(R.id.tvErrorTitle)
             val tvErrorCopyHint = card.findViewById<TextView>(R.id.tvErrorCopyHint)
             val tvErrorText = card.findViewById<TextView>(R.id.tvErrorText)
-            val tvCopyReport = card.findViewById<TextView>(R.id.tvCopyReport)
+            val btnAppInfo = card.findViewById<MaterialButton>(R.id.btnAppInfo)
+            val btnCopyReport = card.findViewById<MaterialButton>(R.id.btnCopyReport)
 
+            if (compat.appIcon != null) {
+                ivAppIcon.setImageDrawable(compat.appIcon)
+            } else {
+                ivAppIcon.setImageResource(R.mipmap.ic_launcher)
+            }
             tvAppName.text = label
             tvBadge.text = badgeText
             tvSummarySub.text = summarySub
 
             val (bgRes, fgRes) = when (state) {
+                HealthState.ISOLATED_OK -> R.color.status_iso_bg to R.color.status_iso_fg
                 HealthState.FULL_SUCCESS -> R.color.status_ok_bg to R.color.status_ok_fg
                 HealthState.READY -> R.color.status_ready_bg to R.color.status_ready_fg
                 HealthState.WARN -> R.color.status_warn_bg to R.color.status_warn_fg
@@ -584,36 +693,69 @@ class MainActivity : AppCompatActivity() {
             tintPill(tvBadge, bgRes, fgRes)
             vDot.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, fgRes))
 
-            val scopeText = if (service == null) "未知 (LSPosed 未连接)" else if (inScope) "✓ 已勾选" else "✗ 未勾选"
+            swIsolateApp.setOnCheckedChangeListener(null)
+            swIsolateApp.isEnabled = service != null
+            swIsolateApp.isChecked = isConfiguredIsolated
+            tvSwitchLabel.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (isConfiguredIsolated && service != null) R.color.status_iso_fg else R.color.text_muted
+                )
+            )
+            var revertingSwitch = false
+            swIsolateApp.setOnCheckedChangeListener { _, checked ->
+                if (revertingSwitch) return@setOnCheckedChangeListener
+                if (!setPackageIsolated(pkg, checked)) {
+                    revertingSwitch = true
+                    swIsolateApp.isChecked = pkg in isolatedPackages
+                    revertingSwitch = false
+                }
+            }
+            llSwitchContainer.setOnClickListener {
+                if (swIsolateApp.isEnabled) {
+                    swIsolateApp.toggle()
+                } else {
+                    Toast.makeText(this, R.string.toast_connect_lsp_first, Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            tvChipCompat.text = "兼容 ${compat.matchedItems}/${compat.totalItems}"
+            tvChipKey.text = "密钥改写 $rewrites"
+            tvChipSso.text = when (reportedIsoMode) {
+                "isolated" -> "独立拦截 $ssoBlocks"
+                "peer_guard" -> "防串号 $ssoBlocks"
+                else -> "同步未拦"
+            }
+
+            val scopeText = if (service == null) "未知 (LSPosed 未连接)" else if (inScope) "已勾选" else "未勾选"
             val procText = when {
                 service == null -> "未知"
-                procTargets.isNotEmpty() -> "✓ 已注入运行中 [" + procTargets.joinToString(", ") { "${it.pid} (${it.state.name})" } + "]"
-                else -> "○ 当前未运行（冷启动按作用域注入）"
+                procTargets.isNotEmpty() -> "运行中 [" + procTargets.joinToString(", ") { "${it.pid} (${it.state.name})" } + "]"
+                else -> "当前未运行（冷启动按作用域注入）"
             }
             val compatText = if (compatOk) {
-                "✓ 4/4 关键入口兼容 · ${compat.variantLabel}"
+                "${compat.matchedItems}/${compat.totalItems} · ${compat.variantLabel}"
             } else {
-                "⚠ ${compat.matchedItems}/${compat.totalItems} 部分缺失"
+                "${compat.matchedItems}/${compat.totalItems} 部分缺失"
+            }
+            val accountIsoText = when {
+                isoMismatch -> "配置已变更（目标=${modeDisplayLabel(expectedMode)}，运行中=${wireModeDisplayLabel(reportedIsoMode)}），请强行停止重启"
+                hasReceipt && reportedIsoMode != "off" -> {
+                    val ssoSuffix = if (ssoDetails.isNotEmpty()) " [$ssoDetails]" else ""
+                    "${wireModeDisplayLabel(reportedIsoMode)} (Hook $ssoHooks 处 · 拦截 $ssoBlocks 次)$ssoSuffix"
+                }
+                else -> "${modeDisplayLabel(expectedMode)}（冷启动生效）"
             }
             val receiptText = if (hasReceipt) {
                 val t = timeFmt.format(Date(updatedAt))
                 val detailSuffix = if (hookDetails.isNotEmpty()) "\n挂载详情: $hookDetails" else ""
                 when {
-                    err.isNotEmpty() -> "✗ Hook 报错 ($t)$detailSuffix"
-                    verMismatch -> "⚠ 上次回执属于旧版本 $reportedVer ($t)，请重启应用"
-                    else -> "✓ 实测成功 ($t): KeyStore $bootHooks 处 + MSAL $msalHooks 处 | 改写 $rewrites 次$detailSuffix"
+                    err.isNotEmpty() -> "Hook 报错 ($t)$detailSuffix"
+                    verMismatch -> "回执属于旧版本 $reportedVer ($t)，请重启"
+                    else -> "实测正常 ($t): KeyStore $bootHooks 处 + MSAL $msalHooks 处 | 改写 $rewrites 次$detailSuffix"
                 }
             } else {
-                "○ 尚无进程回执（启用作用域后打开一次 $label 即可生成）"
-            }
-            val accountIsoText = when {
-                isoMismatch -> "⚠ 配置已变更（当前=${if (accountIsolationEnabled) "开启" else "关闭"}，进程=${if (reportedIsoEnabled) "开启" else "关闭"}），需强行停止重启"
-                hasReceipt && reportedIsoEnabled -> {
-                    val ssoSuffix = if (ssoDetails.isNotEmpty()) " [$ssoDetails]" else ""
-                    "✓ 已开启 (Hook $ssoHooks 处 · 拦截/隔离 $ssoBlocks 次)$ssoSuffix"
-                }
-                accountIsolationEnabled -> "○ 已开启配置（冷启动 $label 后生效）"
-                else -> "○ 未开启（仅隔离 AdalKey 密钥）"
+                "尚无进程回执（启用作用域后打开一次 $label 即可生成）"
             }
 
             val detailText = buildString {
@@ -623,7 +765,7 @@ class MainActivity : AppCompatActivity() {
                 append("作用域: $scopeText\n")
                 append("进程状态: $procText\n")
                 append("代码兼容: $compatText\n")
-                append("账户隔离: $accountIsoText\n")
+                append("账户策略: $accountIsoText\n")
                 append("进程回执: $receiptText")
             }
             tvDetailMeta.text = detailText
@@ -632,7 +774,7 @@ class MainActivity : AppCompatActivity() {
                 if (err.isNotEmpty()) add("Hook 报错: $err")
                 if (!compatOk) add("缺失签名 (${compat.matchedItems}/${compat.totalItems}): ${compat.missingDetails.joinToString(", ")}")
                 if (verMismatch) add("版本不一致: 回执为 $reportedVer，当前已安装 ${compat.versionName}")
-                if (isoMismatch) add("账户隔离配置未同步: 请强行停止 $label 并重新打开")
+                if (isoMismatch) add("策略待生效: 请点击下方「应用信息」强行停止 $label 并重新打开")
             }
 
             if (errorReasons.isNotEmpty()) {
@@ -661,17 +803,17 @@ class MainActivity : AppCompatActivity() {
                     append(errorReasons.joinToString("\n"))
                 }
             }
-            tvCopyReport.setOnClickListener {
+            btnAppInfo.setOnClickListener { openAppDetails(pkg) }
+            btnCopyReport.setOnClickListener {
                 copyToClipboard("OfficeAdalKeyIsolator Report", fullReportCopy, R.string.toast_report_copied)
             }
 
-            val applyExpanded = { expanded: Boolean ->
-                llDetails.visibility = if (expanded) View.VISIBLE else View.GONE
-                tvChevron.text = if (expanded) "▴" else "▾"
-            }
-            applyExpanded(pkg in expandedPackages)
+            val initiallyExpanded = pkg in expandedPackages
+            llDetails.visibility = if (initiallyExpanded) View.VISIBLE else View.GONE
+            ivChevron.rotation = if (initiallyExpanded) 180f else 0f
 
             card.setOnClickListener {
+                TransitionManager.beginDelayedTransition(llRootContent)
                 val nowExpanded = if (pkg in expandedPackages) {
                     expandedPackages.remove(pkg)
                     false
@@ -679,19 +821,41 @@ class MainActivity : AppCompatActivity() {
                     expandedPackages.add(pkg)
                     true
                 }
-                applyExpanded(nowExpanded)
+                llDetails.visibility = if (nowExpanded) View.VISIBLE else View.GONE
+                ivChevron.animate().rotation(if (nowExpanded) 180f else 0f).setDuration(180).start()
             }
 
             llInstalledList.addView(card)
         }
 
+        val installedIsolatedCount = installedList.count { (pkg, _) -> pkg in isolatedPackages }
         if (installedList.isEmpty()) {
             tvNoInstalled.visibility = View.VISIBLE
-            tvHookSummary.text = "当前设备未检测到 Office 目标应用"
+            tvStatVerified.text = "0/0"
+            tvStatIsolated.text = "0"
+            tvStatActivity.text = "0/0"
+            if (service != null) {
+                tvHookSummary.text = "当前设备未检测到 Office 目标应用"
+            }
         } else {
             tvNoInstalled.visibility = View.GONE
-            val isoSummary = if (accountIsolationEnabled || totalSsoBlocks > 0) " · 同步拦截 $totalSsoBlocks 次" else ""
-            tvHookSummary.text = "已安装 ${installedList.size} 个应用 · 已通过验证 $fullSuccessCount / ${installedList.size} · 密钥改写 $totalRewrites 次$isoSummary"
+            tvStatVerified.text = "$fullSuccessCount/${installedList.size}"
+            tvStatIsolated.text = installedIsolatedCount.toString()
+            tvStatActivity.text = "$totalRewrites / $totalSsoBlocks"
+            if (service != null) {
+                tvHookSummary.text = if (installedIsolatedCount > 0) {
+                    "独立账户 $installedIsolatedCount 个 · 其余共享（已启用防串号保护）"
+                } else {
+                    "全部使用默认共享账户（已隔离 AdalKey 密钥防掉登录）"
+                }
+            }
+        }
+
+        if (pendingRestartCount > 0) {
+            cardRestartBanner.visibility = View.VISIBLE
+            tvRestartBannerTitle.text = getString(R.string.restart_banner_title, pendingRestartCount)
+        } else {
+            cardRestartBanner.visibility = View.GONE
         }
 
         if (uninstalledList.isNotEmpty()) {
@@ -699,9 +863,31 @@ class MainActivity : AppCompatActivity() {
             tvUninstalledHeader.text = "未安装的 Office 目标 (${uninstalledList.size})"
             tvUninstalledBody.text = uninstalledList.joinToString("\n") { (pkg, label) -> "• $label ($pkg)" }
             tvUninstalledBody.visibility = if (uninstalledExpanded) View.VISIBLE else View.GONE
-            tvUninstalledChevron.text = if (uninstalledExpanded) "▴" else "▾"
+            ivUninstalledChevron.rotation = if (uninstalledExpanded) 180f else 0f
         } else {
             cardUninstalled.visibility = View.GONE
+        }
+    }
+
+    private fun modeDisplayLabel(mode: AccountIsolator.Mode): String = when (mode) {
+        AccountIsolator.Mode.FULL_ISOLATION -> "独立账户"
+        AccountIsolator.Mode.PEER_GUARD -> "共享账户（防串号）"
+        AccountIsolator.Mode.OFF -> "共享账户"
+    }
+
+    private fun wireModeDisplayLabel(wire: String): String = when (wire) {
+        "isolated" -> "独立账户"
+        "peer_guard" -> "共享账户（防串号）"
+        else -> "共享账户"
+    }
+
+    private fun openAppDetails(pkg: String) {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", pkg, null)
+                }
+            )
         }
     }
 
@@ -718,11 +904,11 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private val TARGET_PACKAGES = listOf(
-            "com.microsoft.office.excel" to "Microsoft Excel",
+            "com.microsoft.office.officehubrow" to "Microsoft 365 (Copilot)",
             "com.microsoft.office.word" to "Microsoft Word",
+            "com.microsoft.office.excel" to "Microsoft Excel",
             "com.microsoft.office.powerpoint" to "Microsoft PowerPoint",
             "com.microsoft.office.onenote" to "Microsoft OneNote",
-            "com.microsoft.office.officehubrow" to "Microsoft 365 (Copilot)",
         )
     }
 }
