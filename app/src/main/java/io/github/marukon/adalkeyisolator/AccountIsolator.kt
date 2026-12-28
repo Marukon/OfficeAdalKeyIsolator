@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
 import java.util.Collections
@@ -396,20 +397,24 @@ internal class AccountIsolator(
                     (m.parameterTypes.firstOrNull() == String::class.java ||
                         m.parameterTypes.firstOrNull() == VersionedPackage::class.java)
             }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val arg0 = chain.getArg(0)
-                    val targetPkg = when (arg0) {
-                        is String -> arg0
-                        is VersionedPackage -> arg0.packageName
-                        else -> null
+                module.hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+                    .intercept { chain ->
+                        val targetPkg = runCatching {
+                            when (val arg0 = chain.getArg(0)) {
+                                is String -> arg0
+                                is VersionedPackage -> arg0.packageName
+                                else -> null
+                            }
+                        }.getOrNull()
+                        if (targetPkg != null && targetPkg in hiddenPackages) {
+                            runCatching {
+                                recordIntercept(blockKindForPackage(targetPkg), "pkgInfo", "${method.name} hid $targetPkg")
+                            }
+                            throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
+                        }
+                        chain.proceed()
                     }
-                    if (targetPkg != null && targetPkg in hiddenPackages) {
-                        val kind = blockKindForPackage(targetPkg)
-                        recordIntercept(kind, "pkgInfo", "${method.name} hid $targetPkg")
-                        throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
-                    }
-                    chain.proceed()
-                }
                 hooked++
             }
 
@@ -417,16 +422,19 @@ internal class AccountIsolator(
                 (m.name == "getServiceInfo" || m.name == "getProviderInfo") &&
                     m.parameterTypes.firstOrNull() == ComponentName::class.java
             }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val cn = chain.getArg(0) as? ComponentName
-                    val targetPkg = cn?.packageName
-                    if (targetPkg != null && targetPkg in hiddenPackages) {
-                        val kind = blockKindForPackage(targetPkg)
-                        recordIntercept(kind, "compInfo", "${method.name} hid ${cn.flattenToShortString()}")
-                        throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
+                module.hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+                    .intercept { chain ->
+                        val cn = runCatching { chain.getArg(0) as? ComponentName }.getOrNull()
+                        val targetPkg = cn?.packageName
+                        if (targetPkg != null && targetPkg in hiddenPackages) {
+                            runCatching {
+                                recordIntercept(blockKindForPackage(targetPkg), "compInfo", "${method.name} hid ${cn.flattenToShortString()}")
+                            }
+                            throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
+                        }
+                        chain.proceed()
                     }
-                    chain.proceed()
-                }
                 hooked++
             }
 
@@ -533,15 +541,18 @@ internal class AccountIsolator(
                 (m.name == "createPackageContext" || m.name == "createPackageContextAsUser") &&
                     m.parameterTypes.firstOrNull() == String::class.java
             }.forEach { method ->
-                module.hook(method).intercept { chain ->
-                    val targetPkg = chain.getArg(0) as? String
-                    if (targetPkg != null && targetPkg != activePkg && targetPkg in hiddenPackages) {
-                        val kind = blockKindForPackage(targetPkg)
-                        recordIntercept(kind, "pkgCtx", "${method.name} blocked $targetPkg")
-                        throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
+                module.hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+                    .intercept { chain ->
+                        val targetPkg = runCatching { chain.getArg(0) as? String }.getOrNull()
+                        if (targetPkg != null && targetPkg != activePkg && targetPkg in hiddenPackages) {
+                            runCatching {
+                                recordIntercept(blockKindForPackage(targetPkg), "pkgCtx", "${method.name} blocked $targetPkg")
+                            }
+                            throw PackageManager.NameNotFoundException("Isolated by OfficeAdalKeyIsolator: $targetPkg")
+                        }
+                        chain.proceed()
                     }
-                    chain.proceed()
-                }
                 hooked++
             }
 
