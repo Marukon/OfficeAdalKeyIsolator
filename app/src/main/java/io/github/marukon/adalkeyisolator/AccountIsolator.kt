@@ -32,12 +32,6 @@ internal class AccountIsolator(
     private val onFirstIntercept: () -> Unit
 ) {
 
-    enum class Mode(val wireValue: String) {
-        OFF("off"),
-        PEER_GUARD("peer_guard"),
-        FULL_ISOLATION("isolated")
-    }
-
     val hookCount = AtomicInteger(0)
     val sharedPrefBlocks = AtomicInteger(0)
     val tokenShareBlocks = AtomicInteger(0)
@@ -85,9 +79,9 @@ internal class AccountIsolator(
         }
     }
 
-    fun installSystemHooks(activePkg: String, mode: Mode, isolatedPeers: Set<String>) {
-        if (mode == Mode.OFF) return
-        val fullIsolation = mode == Mode.FULL_ISOLATION
+    fun installSystemHooks(activePkg: String, mode: IsolationMode, isolatedPeers: Set<String>) {
+        if (mode == IsolationMode.OFF) return
+        val fullIsolation = mode == IsolationMode.FULL_ISOLATION
         val peerTargets = isolatedPeers.filterTo(HashSet()) { it != activePkg }
         if (!fullIsolation && peerTargets.isEmpty()) return
 
@@ -105,8 +99,8 @@ internal class AccountIsolator(
         )
     }
 
-    fun installAppHooks(activePkg: String, mode: Mode, classLoader: ClassLoader): Int {
-        if (mode != Mode.FULL_ISOLATION) return 0
+    fun installAppHooks(activePkg: String, mode: IsolationMode, classLoader: ClassLoader): Int {
+        if (mode != IsolationMode.FULL_ISOLATION) return 0
         var added = 0
         runCatching {
             val sharedPrefSvc = classLoader.loadClass(CLS_SHARED_PREF_SERVICE)

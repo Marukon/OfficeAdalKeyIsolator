@@ -156,8 +156,8 @@ class MainActivity : AppCompatActivity() {
             override fun onServiceBind(service: XposedService) {
                 xposedService = service
                 val loaded = runCatching {
-                    MainHook.resolveIsolatedPackages(
-                        service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
+                    IsolationConfig.resolveIsolatedPackages(
+                        service.getRemotePreferences(IsolationConfig.PREF_MODULE_CONFIG)
                     )
                 }.getOrDefault(emptySet())
                 runOnUiThread {
@@ -243,10 +243,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun persistIsolatedPackages(service: XposedService, next: Set<String>): Boolean {
         val saved = runCatching {
-            service.getRemotePreferences(MainHook.PREF_MODULE_CONFIG)
+            service.getRemotePreferences(IsolationConfig.PREF_MODULE_CONFIG)
                 .edit()
-                .putStringSet(MainHook.KEY_ISOLATED_PACKAGES, HashSet(next))
-                .putBoolean(MainHook.KEY_ACCOUNT_ISOLATION_ENABLED, next.isNotEmpty())
+                .putStringSet(IsolationConfig.KEY_ISOLATED_PACKAGES, HashSet(next))
+                .putBoolean(IsolationConfig.KEY_ACCOUNT_ISOLATION_ENABLED, next.isNotEmpty())
                 .apply()
             true
         }.getOrDefault(false)
@@ -354,7 +354,7 @@ class MainActivity : AppCompatActivity() {
         for ((pkg, compat) in results) {
             if (!compat.installed) continue
             runCatching {
-                val intent = Intent(MainHook.ACTION_PING).setPackage(pkg)
+                val intent = Intent(IsolationConfig.ACTION_PING).setPackage(pkg)
                 sendOrderedBroadcast(
                     intent,
                     null,
@@ -526,7 +526,7 @@ class MainActivity : AppCompatActivity() {
         btnPresetAllShared.isEnabled = canToggle && isolatedPackages.isNotEmpty()
         btnPresetAllIsolated.isEnabled = canToggle && installedList.any { (pkg, _) -> pkg !in isolatedPackages }
 
-        val expectedPeerSig = MainHook.formatPeerSignature(isolatedPackages)
+        val expectedPeerSig = IsolationConfig.formatPeerSignature(isolatedPackages)
         var fullSuccessCount = 0
         var totalRewrites = 0
         var totalSsoBlocks = 0
@@ -555,11 +555,11 @@ class MainActivity : AppCompatActivity() {
             val ssoBlocks = statusPrefs.getInt("${pkg}_sso_blocks", 0)
             val ssoDetails = statusPrefs.getString("${pkg}_sso_details", "").orEmpty()
 
-            val expectedMode = MainHook.computeIsolationMode(pkg, isolatedPackages)
+            val expectedMode = IsolationConfig.computeMode(pkg, isolatedPackages)
             val isConfiguredIsolated = pkg in isolatedPackages
             val verMismatch = hasReceipt && reportedVer.isNotEmpty() && compat.versionName.isNotEmpty() && reportedVer != compat.versionName
             val modeMismatch = reportedIsoMode != expectedMode.wireValue ||
-                (expectedMode == AccountIsolator.Mode.PEER_GUARD && reportedPeersSig != expectedPeerSig)
+                (expectedMode == IsolationMode.PEER_GUARD && reportedPeersSig != expectedPeerSig)
             val isoMismatch = service != null && procTargets.isNotEmpty() && hasReceipt && !verMismatch && modeMismatch
 
             if (hasReceipt && !verMismatch) {
@@ -869,10 +869,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun modeDisplayLabel(mode: AccountIsolator.Mode): String = when (mode) {
-        AccountIsolator.Mode.FULL_ISOLATION -> "独立账户"
-        AccountIsolator.Mode.PEER_GUARD -> "共享账户（防串号）"
-        AccountIsolator.Mode.OFF -> "共享账户"
+    private fun modeDisplayLabel(mode: IsolationMode): String = when (mode) {
+        IsolationMode.FULL_ISOLATION -> "独立账户"
+        IsolationMode.PEER_GUARD -> "共享账户（防串号）"
+        IsolationMode.OFF -> "共享账户"
     }
 
     private fun wireModeDisplayLabel(wire: String): String = when (wire) {

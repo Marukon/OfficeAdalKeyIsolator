@@ -6,7 +6,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -48,7 +47,7 @@ class MainHook : XposedModule() {
     private var lastError: String? = null
 
     @Volatile
-    private var isolationMode: AccountIsolator.Mode = AccountIsolator.Mode.OFF
+    private var isolationMode: IsolationMode = IsolationMode.OFF
 
     @Volatile
     private var isolatedPeersSignature: String = ""
@@ -63,7 +62,7 @@ class MainHook : XposedModule() {
     }
 
     private fun readIsolatedPackages(): Set<String> = runCatching {
-        resolveIsolatedPackages(getRemotePreferences(PREF_MODULE_CONFIG))
+        IsolationConfig.resolveIsolatedPackages(getRemotePreferences(IsolationConfig.PREF_MODULE_CONFIG))
     }.onFailure {
         logBoth(Log.WARN, "Failed to read remote preferences: ${it.message}", it)
     }.getOrDefault(emptySet())
@@ -82,10 +81,10 @@ class MainHook : XposedModule() {
         if (param.isFirstPackage && bootHooked.compareAndSet(false, true)) {
             hookAndroidKeyStore(isolatedAlias)
             val isolatedPackages = readIsolatedPackages()
-            val mode = computeIsolationMode(activePkg, isolatedPackages)
+            val mode = IsolationConfig.computeMode(activePkg, isolatedPackages)
             isolationMode = mode
-            isolatedPeersSignature = formatPeerSignature(isolatedPackages)
-            if (mode != AccountIsolator.Mode.OFF) {
+            isolatedPeersSignature = IsolationConfig.formatPeerSignature(isolatedPackages)
+            if (mode != IsolationMode.OFF) {
                 accountIsolator.installSystemHooks(activePkg, mode, isolatedPackages)
             }
         }
@@ -158,7 +157,7 @@ class MainHook : XposedModule() {
                     setResult(Activity.RESULT_OK, pkg, buildStatusBundle(pkg))
                 }
             }
-            app.registerReceiver(receiver, IntentFilter(ACTION_PING), Context.RECEIVER_EXPORTED)
+            app.registerReceiver(receiver, IntentFilter(IsolationConfig.ACTION_PING), Context.RECEIVER_EXPORTED)
         }.onFailure {
             recordError("Ping receiver failed: ${it.message}", it)
         }
@@ -179,7 +178,7 @@ class MainHook : XposedModule() {
         } else {
             msalHookLabels.sorted().joinToString(", ")
         }
-        val isoActive = isolationMode != AccountIsolator.Mode.OFF
+        val isoActive = isolationMode != IsolationMode.OFF
         return Bundle().apply {
             putInt(StatusProvider.KEY_BOOT_HOOK_COUNT, bootHookCount.get())
             putInt(StatusProvider.KEY_MSAL_HOOK_COUNT, msalHookCount.get())
@@ -190,7 +189,7 @@ class MainHook : XposedModule() {
             putString(StatusProvider.KEY_ERROR, lastError.orEmpty())
             putBoolean(
                 StatusProvider.KEY_ACCOUNT_ISOLATION_ENABLED,
-                isolationMode == AccountIsolator.Mode.FULL_ISOLATION
+                isolationMode == IsolationMode.FULL_ISOLATION
             )
             putString(StatusProvider.KEY_ISOLATION_MODE, isolationMode.wireValue)
             putString(StatusProvider.KEY_ISOLATED_PEERS_SIGNATURE, isolatedPeersSignature)
@@ -370,7 +369,7 @@ class MainHook : XposedModule() {
             logBoth(Log.INFO, "Hooked $count MSAL KeyProvider entry points for $pkg -> $isolatedAlias")
         }
 
-        if (isolationMode != AccountIsolator.Mode.OFF) {
+        if (isolationMode != IsolationMode.OFF) {
             accountIsolator.installAppHooks(pkg, isolationMode, classLoader)
         }
     }
@@ -389,31 +388,6 @@ class MainHook : XposedModule() {
         private const val TAG = "OfficeAdalKeyIsolator"
         private const val ADAL_KEY_ALIAS = "AdalKey"
         private const val ANDROID_KEY_STORE = "AndroidKeyStore"
-        const val ACTION_PING = "io.github.marukon.adalkeyisolator.ACTION_PING"
-        const val PREF_MODULE_CONFIG = "module_config"
-        const val KEY_ACCOUNT_ISOLATION_ENABLED = "account_isolation_enabled"
-        const val KEY_ISOLATED_PACKAGES = "isolated_packages"
-
-        fun resolveIsolatedPackages(prefs: SharedPreferences): Set<String> {
-            return if (prefs.contains(KEY_ISOLATED_PACKAGES)) {
-                prefs.getStringSet(KEY_ISOLATED_PACKAGES, emptySet())
-                    ?.filterTo(LinkedHashSet()) { it in StatusProvider.TARGET_PACKAGE_SET }
-                    .orEmpty()
-            } else if (prefs.getBoolean(KEY_ACCOUNT_ISOLATION_ENABLED, false)) {
-                StatusProvider.TARGET_PACKAGE_SET
-            } else {
-                emptySet()
-            }
-        }
-
-        internal fun computeIsolationMode(pkg: String, isolatedPackages: Set<String>): AccountIsolator.Mode = when {
-            pkg in isolatedPackages -> AccountIsolator.Mode.FULL_ISOLATION
-            isolatedPackages.isNotEmpty() -> AccountIsolator.Mode.PEER_GUARD
-            else -> AccountIsolator.Mode.OFF
-        }
-
-        fun formatPeerSignature(isolatedPackages: Set<String>): String =
-            isolatedPackages.sorted().joinToString(",")
 
         private const val CLS_PROVIDER_FACTORY =
             "com.microsoft.identity.common.crypto.KeyStoreBackedSecretKeyProviderFactory"
