@@ -29,6 +29,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnRequestScope: MaterialButton
     private lateinit var cardRestartBanner: MaterialCardView
     private lateinit var tvRestartBannerTitle: TextView
+    private lateinit var btnRestartBannerAction: MaterialButton
     private lateinit var btnPresetAllShared: MaterialButton
     private lateinit var btnPresetAllIsolated: MaterialButton
     private lateinit var llInstalledList: LinearLayout
@@ -117,6 +119,7 @@ class MainActivity : AppCompatActivity() {
         btnRequestScope = findViewById(R.id.btnRequestScope)
         cardRestartBanner = findViewById(R.id.cardRestartBanner)
         tvRestartBannerTitle = findViewById(R.id.tvRestartBannerTitle)
+        btnRestartBannerAction = findViewById(R.id.btnRestartBannerAction)
         btnPresetAllShared = findViewById(R.id.btnPresetAllShared)
         btnPresetAllIsolated = findViewById(R.id.btnPresetAllIsolated)
         llInstalledList = findViewById(R.id.llInstalledList)
@@ -466,7 +469,7 @@ class MainActivity : AppCompatActivity() {
         var fullSuccessCount = 0
         var totalRewrites = 0
         var totalSsoBlocks = 0
-        var pendingRestartCount = 0
+        val pendingRestartTargets = mutableListOf<PendingRestartTarget>()
 
         for ((pkg, label) in installedList) {
             val compat = compatCache[pkg] ?: continue
@@ -506,8 +509,14 @@ class MainActivity : AppCompatActivity() {
                 totalRewrites += rewrites
                 if (reportedIsoMode != "off") totalSsoBlocks += ssoBlocks
             }
-            if (compat.signatureVerified && (isoMismatch || (procTargets.isNotEmpty() && verMismatch))) {
-                pendingRestartCount++
+            val cardNeedsRestart = PendingRestartAction.needsRestart(
+                signatureVerified = compat.signatureVerified,
+                isoMismatch = isoMismatch,
+                hasRunningProcess = procTargets.isNotEmpty(),
+                verMismatch = verMismatch,
+            )
+            if (cardNeedsRestart) {
+                pendingRestartTargets.add(PendingRestartTarget(pkg, label))
             }
 
             val receiptOk = compat.signatureVerified && hasReceipt && err.isEmpty() && !verMismatch && bootHooks > 0 && msalHooks > 0
@@ -606,6 +615,7 @@ class MainActivity : AppCompatActivity() {
             val llSwitchContainer = card.findViewById<LinearLayout>(R.id.llSwitchContainer)
             val swIsolateApp = card.findViewById<MaterialSwitch>(R.id.swIsolateApp)
             val tvSwitchLabel = card.findViewById<TextView>(R.id.tvSwitchLabel)
+            val btnQuickAppInfo = card.findViewById<MaterialButton>(R.id.btnQuickAppInfo)
             val llDetails = card.findViewById<LinearLayout>(R.id.llDetails)
             val tvChipCompat = card.findViewById<TextView>(R.id.tvChipCompat)
             val tvChipKey = card.findViewById<TextView>(R.id.tvChipKey)
@@ -760,6 +770,7 @@ class MainActivity : AppCompatActivity() {
                     append(errorReasons.joinToString("\n"))
                 }
             }
+            btnQuickAppInfo.setOnClickListener { openAppDetails(pkg) }
             btnAppInfo.setOnClickListener { openAppDetails(pkg) }
             btnCopyReport.setOnClickListener {
                 copyToClipboard("OfficeAdalKeyIsolator Report", fullReportCopy, R.string.toast_report_copied)
@@ -767,6 +778,11 @@ class MainActivity : AppCompatActivity() {
 
             val initiallyExpanded = pkg in expandedPackages
             llDetails.visibility = if (initiallyExpanded) View.VISIBLE else View.GONE
+            btnQuickAppInfo.visibility = if (PendingRestartAction.shouldShowQuickAppInfo(cardNeedsRestart, initiallyExpanded)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
             ivChevron.rotation = if (initiallyExpanded) 180f else 0f
 
             card.setOnClickListener {
@@ -779,6 +795,11 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 llDetails.visibility = if (nowExpanded) View.VISIBLE else View.GONE
+                btnQuickAppInfo.visibility = if (PendingRestartAction.shouldShowQuickAppInfo(cardNeedsRestart, nowExpanded)) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
                 ivChevron.animate().rotation(if (nowExpanded) 180f else 0f).setDuration(180).start()
             }
 
@@ -814,11 +835,30 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (pendingRestartCount > 0) {
-            cardRestartBanner.visibility = View.VISIBLE
-            tvRestartBannerTitle.text = getString(R.string.restart_banner_title, pendingRestartCount)
-        } else {
-            cardRestartBanner.visibility = View.GONE
+        when (val bannerAction = PendingRestartAction.resolveBannerAction(pendingRestartTargets)) {
+            RestartBannerAction.None -> {
+                cardRestartBanner.visibility = View.GONE
+                btnRestartBannerAction.setOnClickListener(null)
+            }
+            is RestartBannerAction.OpenSingle -> {
+                cardRestartBanner.visibility = View.VISIBLE
+                tvRestartBannerTitle.text = getString(R.string.restart_banner_title, 1)
+                btnRestartBannerAction.text = getString(
+                    R.string.btn_restart_banner_open_single,
+                    bannerAction.target.label
+                )
+                btnRestartBannerAction.setOnClickListener {
+                    openAppDetails(bannerAction.target.packageName)
+                }
+            }
+            is RestartBannerAction.ShowPicker -> {
+                cardRestartBanner.visibility = View.VISIBLE
+                tvRestartBannerTitle.text = getString(R.string.restart_banner_title, bannerAction.targets.size)
+                btnRestartBannerAction.text = getString(R.string.btn_restart_banner_choose_app)
+                btnRestartBannerAction.setOnClickListener {
+                    showPendingRestartPicker(bannerAction.targets)
+                }
+            }
         }
 
         if (uninstalledList.isNotEmpty()) {
@@ -842,6 +882,18 @@ class MainActivity : AppCompatActivity() {
         "isolated" -> "独立账户"
         "peer_guard" -> "共享账户（防串号）"
         else -> "共享账户"
+    }
+
+    private fun showPendingRestartPicker(targets: List<PendingRestartTarget>) {
+        if (targets.isEmpty()) return
+        val labels = targets.map { it.label }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_pending_restart_title)
+            .setItems(labels) { _, which ->
+                targets.getOrNull(which)?.let { openAppDetails(it.packageName) }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun openAppDetails(pkg: String) {
