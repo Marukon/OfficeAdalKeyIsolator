@@ -2,12 +2,14 @@ package io.github.marukon.adalkeyisolator
 
 import android.app.Activity
 import android.app.Application
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -156,10 +158,33 @@ class MainHook : XposedModule() {
         runCatching {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
+                    val callerToken = runCatching {
+                        intent?.getParcelableExtra(
+                            IsolationConfig.EXTRA_CALLER_TOKEN,
+                            PendingIntent::class.java
+                        )
+                    }.getOrNull()
+                    val isApi34Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                    val senderPkg = if (isApi34Plus) sentFromPackage else null
+                    if (!IsolationConfig.isAuthorizedPingCaller(
+                            expectedPackage = BuildConfig.APPLICATION_ID,
+                            tokenCreatorPackage = callerToken?.creatorPackage,
+                            sentFromPackage = senderPkg,
+                            requireSentFromPackage = isApi34Plus
+                        )
+                    ) {
+                        return
+                    }
                     setResult(Activity.RESULT_OK, pkg, buildStatusBundle(pkg))
                 }
             }
-            app.registerReceiver(receiver, IntentFilter(IsolationConfig.ACTION_PING), Context.RECEIVER_EXPORTED)
+            app.registerReceiver(
+                receiver,
+                IntentFilter(IsolationConfig.ACTION_PING),
+                IsolationConfig.PERMISSION_PING,
+                null,
+                Context.RECEIVER_EXPORTED
+            )
         }.onFailure {
             recordError("Ping receiver failed: ${it.message}", it)
         }
