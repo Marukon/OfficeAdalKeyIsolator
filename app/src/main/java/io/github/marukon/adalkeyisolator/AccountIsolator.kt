@@ -57,6 +57,8 @@ internal class AccountIsolator(
         BROKER
     }
 
+    private enum class AccountDecision { KEEP, UNWRAP, HIDE_EXTERNAL, HIDE_UNMATCHED_OFFICE, HIDE_PEER_SLOT }
+
     fun totalIntercepts(): Int =
         sharedPrefBlocks.get() + tokenShareBlocks.get() + brokerBlocks.get() + accountMgrRewrites.get()
 
@@ -162,6 +164,29 @@ internal class AccountIsolator(
         return added
     }
 
+    private fun classifyServiceTarget(
+        action: String?,
+        serviceClass: String?,
+        targetPkg: String?,
+        activePkg: String,
+        fullIsolation: Boolean,
+        peerTargets: Set<String>
+    ): BlockKind {
+        if (fullIsolation &&
+            ((targetPkg != null && targetPkg in BROKER_PACKAGES) ||
+                (action != null && action in BROKER_SERVICE_ACTIONS))
+        ) {
+            return BlockKind.BROKER
+        }
+        val shouldIsolateTarget = if (fullIsolation) targetPkg != activePkg else targetPkg != null && targetPkg in peerTargets
+        if (!shouldIsolateTarget) return BlockKind.NONE
+        return when {
+            action == ACTION_SHARED_PREF_BIND || serviceClass == CLS_SHARED_PREF_SERVICE -> BlockKind.SHARED_PREF
+            action == ACTION_TOKEN_SHARING || serviceClass == CLS_TOKEN_SHARING_SERVICE -> BlockKind.TOKEN_SHARE
+            else -> BlockKind.NONE
+        }
+    }
+
     private fun classifyServiceIntent(
         intent: Intent?,
         activePkg: String,
@@ -169,40 +194,10 @@ internal class AccountIsolator(
         peerTargets: Set<String>
     ): BlockKind {
         if (intent == null) return BlockKind.NONE
-        val action = intent.action
-        val cls = intent.component?.className
-        val targetPkg = intent.`package` ?: intent.component?.packageName
-
-        if (fullIsolation) {
-            if (targetPkg != null && targetPkg in BROKER_PACKAGES) {
-                return BlockKind.BROKER
-            }
-            if (action != null && action in BROKER_SERVICE_ACTIONS) {
-                return BlockKind.BROKER
-            }
-            if (action == ACTION_SHARED_PREF_BIND || cls == CLS_SHARED_PREF_SERVICE) {
-                if (targetPkg == null || targetPkg != activePkg) {
-                    return BlockKind.SHARED_PREF
-                }
-            }
-            if (action == ACTION_TOKEN_SHARING || cls == CLS_TOKEN_SHARING_SERVICE) {
-                if (targetPkg == null || targetPkg != activePkg) {
-                    return BlockKind.TOKEN_SHARE
-                }
-            }
-            return BlockKind.NONE
-        }
-
-        // PEER_GUARD: only isolate communication targeting isolated peer packages
-        if (targetPkg != null && targetPkg in peerTargets) {
-            if (action == ACTION_SHARED_PREF_BIND || cls == CLS_SHARED_PREF_SERVICE) {
-                return BlockKind.SHARED_PREF
-            }
-            if (action == ACTION_TOKEN_SHARING || cls == CLS_TOKEN_SHARING_SERVICE) {
-                return BlockKind.TOKEN_SHARE
-            }
-        }
-        return BlockKind.NONE
+        return classifyServiceTarget(
+            intent.action, intent.component?.className, intent.`package` ?: intent.component?.packageName,
+            activePkg, fullIsolation, peerTargets
+        )
     }
 
     private fun classifyResolvedService(
@@ -213,32 +208,7 @@ internal class AccountIsolator(
         peerTargets: Set<String>
     ): BlockKind {
         val svcInfo = ri?.serviceInfo ?: return BlockKind.NONE
-        val svcPkg = svcInfo.packageName
-        val svcCls = svcInfo.name
-        val action = intent?.action
-
-        if (fullIsolation) {
-            if (svcPkg in BROKER_PACKAGES || (action != null && action in BROKER_SERVICE_ACTIONS)) {
-                return BlockKind.BROKER
-            }
-            if ((action == ACTION_SHARED_PREF_BIND || svcCls == CLS_SHARED_PREF_SERVICE) && svcPkg != activePkg) {
-                return BlockKind.SHARED_PREF
-            }
-            if ((action == ACTION_TOKEN_SHARING || svcCls == CLS_TOKEN_SHARING_SERVICE) && svcPkg != activePkg) {
-                return BlockKind.TOKEN_SHARE
-            }
-            return BlockKind.NONE
-        }
-
-        if (svcPkg in peerTargets) {
-            if (action == ACTION_SHARED_PREF_BIND || svcCls == CLS_SHARED_PREF_SERVICE) {
-                return BlockKind.SHARED_PREF
-            }
-            if (action == ACTION_TOKEN_SHARING || svcCls == CLS_TOKEN_SHARING_SERVICE) {
-                return BlockKind.TOKEN_SHARE
-            }
-        }
-        return BlockKind.NONE
+        return classifyServiceTarget(intent?.action, svcInfo.name, svcInfo.packageName, activePkg, fullIsolation, peerTargets)
     }
 
     private fun classifyAuthority(
@@ -615,6 +585,20 @@ internal class AccountIsolator(
         return account
     }
 
+    private fun decideAccountVisibility(
+        accountType: String,
+        accountName: String,
+        fullIsolation: Boolean,
+        accountSuffix: String
+    ): AccountDecision = when {
+        fullIsolation && accountType in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> AccountDecision.HIDE_EXTERNAL
+        fullIsolation && accountType == OFFICE_ACCOUNT_TYPE ->
+            if (accountName.endsWith(accountSuffix)) AccountDecision.UNWRAP else AccountDecision.HIDE_UNMATCHED_OFFICE
+        !fullIsolation && accountType == OFFICE_ACCOUNT_TYPE && accountName.contains(ACCOUNT_SUFFIX_MARKER) ->
+            AccountDecision.HIDE_PEER_SLOT
+        else -> AccountDecision.KEEP
+    }
+
     private fun filterAccounts(
         accounts: Array<Account>?,
         fullIsolation: Boolean,
@@ -624,30 +608,17 @@ internal class AccountIsolator(
         val kept = ArrayList<Account>(accounts.size)
         var changed = false
         for (acc in accounts) {
-            if (fullIsolation) {
-                when {
-                    acc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> {
-                        changed = true
-                        recordAccountMgrRewrite("hid external account type ${acc.type}")
-                    }
-                    acc.type == OFFICE_ACCOUNT_TYPE -> {
-                        if (acc.name.endsWith(accountSuffix)) {
-                            changed = true
-                            kept.add(unwrapIsolatedAccount(acc, accountSuffix))
-                        } else {
-                            changed = true
-                            recordAccountMgrRewrite("hid peer/shared $OFFICE_ACCOUNT_TYPE account")
-                        }
-                    }
-                    else -> kept.add(acc)
-                }
+            val decision = decideAccountVisibility(acc.type, acc.name, fullIsolation, accountSuffix)
+            if (decision == AccountDecision.KEEP) {
+                kept.add(acc)
             } else {
-                // PEER_GUARD: keep all normal shared accounts; only hide isolated peer slots containing "@@"
-                if (acc.type == OFFICE_ACCOUNT_TYPE && acc.name.contains(ACCOUNT_SUFFIX_MARKER)) {
-                    changed = true
-                    recordAccountMgrRewrite("hid isolated peer slot in $OFFICE_ACCOUNT_TYPE")
-                } else {
-                    kept.add(acc)
+                changed = true
+                when (decision) {
+                    AccountDecision.UNWRAP -> kept.add(unwrapIsolatedAccount(acc, accountSuffix))
+                    AccountDecision.HIDE_EXTERNAL -> recordAccountMgrRewrite("hid external account type ${acc.type}")
+                    AccountDecision.HIDE_UNMATCHED_OFFICE -> recordAccountMgrRewrite("hid peer/shared $OFFICE_ACCOUNT_TYPE account")
+                    AccountDecision.HIDE_PEER_SLOT -> recordAccountMgrRewrite("hid isolated peer slot in $OFFICE_ACCOUNT_TYPE")
+                    AccountDecision.KEEP -> Unit
                 }
             }
         }
@@ -788,26 +759,16 @@ internal class AccountIsolator(
                             var changed = false
                             for ((k, v) in res) {
                                 val acc = k as? Account ?: continue
-                                if (fullIsolation) {
-                                    when {
-                                        acc.type in BLOCKED_EXTERNAL_ACCOUNT_TYPES -> {
-                                            changed = true
-                                            recordAccountMgrRewrite("hid external account in visibility map: ${acc.type}")
-                                        }
-                                        acc.type == OFFICE_ACCOUNT_TYPE -> {
-                                            changed = true
-                                            if (acc.name.endsWith(accountSuffix)) {
-                                                kept[unwrapIsolatedAccount(acc, accountSuffix)] = v
-                                            }
-                                        }
-                                        else -> kept[acc] = v
-                                    }
+                                val decision = decideAccountVisibility(acc.type, acc.name, fullIsolation, accountSuffix)
+                                if (decision == AccountDecision.KEEP) {
+                                    kept[acc] = v
                                 } else {
-                                    if (acc.type == OFFICE_ACCOUNT_TYPE && acc.name.contains(ACCOUNT_SUFFIX_MARKER)) {
-                                        changed = true
-                                        recordAccountMgrRewrite("hid isolated peer slot in visibility map")
-                                    } else {
-                                        kept[acc] = v
+                                    changed = true
+                                    when (decision) {
+                                        AccountDecision.UNWRAP -> kept[unwrapIsolatedAccount(acc, accountSuffix)] = v
+                                        AccountDecision.HIDE_EXTERNAL -> recordAccountMgrRewrite("hid external account in visibility map: ${acc.type}")
+                                        AccountDecision.HIDE_PEER_SLOT -> recordAccountMgrRewrite("hid isolated peer slot in visibility map")
+                                        AccountDecision.HIDE_UNMATCHED_OFFICE, AccountDecision.KEEP -> Unit
                                     }
                                 }
                             }
