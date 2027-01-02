@@ -68,6 +68,7 @@ class StatusProvider : ContentProvider() {
         const val KEY_SSO_HOOK_COUNT = "sso_hooks"
         const val KEY_SSO_BLOCK_COUNT = "sso_blocks"
         const val KEY_SSO_DETAILS = "sso_details"
+        const val KEY_HOOK_HEALTH = "hook_health"
 
         val TARGET_PACKAGE_SET = setOf(
             "com.microsoft.office.excel",
@@ -108,7 +109,8 @@ class StatusProvider : ContentProvider() {
             val processName = extras.getString(KEY_PROCESS_NAME).orEmpty()
             val versionName = extras.getString(KEY_VERSION_NAME).orEmpty()
             val hookDetails = extras.getString(KEY_HOOK_DETAILS).orEmpty()
-            val error = extras.getString(KEY_ERROR).orEmpty()
+            val error = DiagnosticSanitizer.sanitizeError(extras.getString(KEY_ERROR))
+            val hookHealth = HookHealthCodec.sanitizeSerialized(extras.getString(KEY_HOOK_HEALTH))
             val isoEnabled = extras.getBoolean(KEY_ACCOUNT_ISOLATION_ENABLED, false)
             val isoMode = extras.getString(KEY_ISOLATION_MODE).orEmpty().ifEmpty {
                 if (isoEnabled) "isolated" else "off"
@@ -138,6 +140,7 @@ class StatusProvider : ContentProvider() {
                 .putString("${pkg}_version", versionName)
                 .putString("${pkg}_hook_details", hookDetails)
                 .putString("${pkg}_error", error)
+                .putString("${pkg}_hook_health", hookHealth)
                 .putBoolean("${pkg}_account_isolation_enabled", isoMode == "isolated")
                 .putString("${pkg}_isolation_mode", isoMode)
                 .putString("${pkg}_isolated_peers_sig", isolatedPeersSig)

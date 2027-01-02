@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 internal class AccountIsolator(
     private val module: XposedModule,
+    private val hookHealth: HookHealthTracker,
     private val logBoth: (priority: Int, msg: String, tr: Throwable?) -> Unit,
     private val recordError: (msg: String, tr: Throwable?) -> Unit,
     private val onFirstIntercept: () -> Unit
@@ -136,25 +137,39 @@ internal class AccountIsolator(
     fun installAppHooks(activePkg: String, mode: IsolationMode, classLoader: ClassLoader): Int {
         if (mode != IsolationMode.FULL_ISOLATION) return 0
         var added = 0
-        runCatching {
-            val sharedPrefSvc = classLoader.loadClass(CLS_SHARED_PREF_SERVICE)
-            val onBind = sharedPrefSvc.getDeclaredMethod("onBind", Intent::class.java)
-            module.hook(onBind).intercept {
-                recordIntercept(BlockKind.SHARED_PREF, "inBind", "inbound SharedPrefService.onBind blocked in $activePkg")
-                null
+        if (!hookHealth.isOk(HookHealthTracker.TARGET_SHARED_PREF_SERVICE)) {
+            runCatching {
+                val sharedPrefSvc = classLoader.loadClass(CLS_SHARED_PREF_SERVICE)
+                val onBind = sharedPrefSvc.getDeclaredMethod("onBind", Intent::class.java)
+                module.hook(onBind).intercept {
+                    recordIntercept(BlockKind.SHARED_PREF, "inBind", "inbound SharedPrefService.onBind blocked in $activePkg")
+                    null
+                }
+                hookCount.incrementAndGet()
+                hookHealth.record(HookHealthTracker.TARGET_SHARED_PREF_SERVICE, HookStatus.OK, "1 method")
+                added++
+            }.onFailure {
+                val reason = DiagnosticSanitizer.formatThrowable(it)
+                hookHealth.record(HookHealthTracker.TARGET_SHARED_PREF_SERVICE, HookStatus.FAILED, reason)
+                recordError("Failed to hook SharedPrefService.onBind: $reason", it)
             }
-            hookCount.incrementAndGet()
-            added++
         }
-        runCatching {
-            val tokenShareSvc = classLoader.loadClass(CLS_TOKEN_SHARING_SERVICE)
-            val onBind = tokenShareSvc.getDeclaredMethod("onBind", Intent::class.java)
-            module.hook(onBind).intercept {
-                recordIntercept(BlockKind.TOKEN_SHARE, "inBind", "inbound TokenSharingService.onBind blocked in $activePkg")
-                null
+        if (!hookHealth.isOk(HookHealthTracker.TARGET_TOKEN_SHARING_SERVICE)) {
+            runCatching {
+                val tokenShareSvc = classLoader.loadClass(CLS_TOKEN_SHARING_SERVICE)
+                val onBind = tokenShareSvc.getDeclaredMethod("onBind", Intent::class.java)
+                module.hook(onBind).intercept {
+                    recordIntercept(BlockKind.TOKEN_SHARE, "inBind", "inbound TokenSharingService.onBind blocked in $activePkg")
+                    null
+                }
+                hookCount.incrementAndGet()
+                hookHealth.record(HookHealthTracker.TARGET_TOKEN_SHARING_SERVICE, HookStatus.OK, "1 method")
+                added++
+            }.onFailure {
+                val reason = DiagnosticSanitizer.formatThrowable(it)
+                hookHealth.record(HookHealthTracker.TARGET_TOKEN_SHARING_SERVICE, HookStatus.FAILED, reason)
+                recordError("Failed to hook TokenSharingService.onBind: $reason", it)
             }
-            hookCount.incrementAndGet()
-            added++
         }
         if (added > 0) {
             logBoth(Log.INFO, "Hooked $added inbound sync services for $activePkg", null)
@@ -496,8 +511,19 @@ internal class AccountIsolator(
             }
 
             hookCount.addAndGet(hooked)
+            if (hooked > 0) {
+                hookHealth.record(HookHealthTracker.TARGET_PACKAGE_MANAGER, HookStatus.OK, "$hooked methods")
+            } else {
+                hookHealth.record(
+                    HookHealthTracker.TARGET_PACKAGE_MANAGER,
+                    HookStatus.FAILED,
+                    "NoSuchMethodException: no PackageManager methods matched"
+                )
+            }
         }.onFailure {
-            recordError("Failed to hook ApplicationPackageManager: ${it.message}", it)
+            val reason = DiagnosticSanitizer.formatThrowable(it)
+            hookHealth.record(HookHealthTracker.TARGET_PACKAGE_MANAGER, HookStatus.FAILED, reason)
+            recordError("Failed to hook ApplicationPackageManager: $reason", it)
         }
     }
 
@@ -557,8 +583,19 @@ internal class AccountIsolator(
             }
 
             hookCount.addAndGet(hooked)
+            if (hooked > 0) {
+                hookHealth.record(HookHealthTracker.TARGET_CONTEXT_IMPL, HookStatus.OK, "$hooked methods")
+            } else {
+                hookHealth.record(
+                    HookHealthTracker.TARGET_CONTEXT_IMPL,
+                    HookStatus.FAILED,
+                    "NoSuchMethodException: no ContextImpl methods matched"
+                )
+            }
         }.onFailure {
-            recordError("Failed to hook ContextImpl: ${it.message}", it)
+            val reason = DiagnosticSanitizer.formatThrowable(it)
+            hookHealth.record(HookHealthTracker.TARGET_CONTEXT_IMPL, HookStatus.FAILED, reason)
+            recordError("Failed to hook ContextImpl: $reason", it)
         }
     }
 
@@ -595,8 +632,19 @@ internal class AccountIsolator(
             }
 
             hookCount.addAndGet(hooked)
+            if (hooked > 0) {
+                hookHealth.record(HookHealthTracker.TARGET_CONTENT_RESOLVER, HookStatus.OK, "$hooked methods")
+            } else {
+                hookHealth.record(
+                    HookHealthTracker.TARGET_CONTENT_RESOLVER,
+                    HookStatus.FAILED,
+                    "NoSuchMethodException: no ContentResolver methods matched"
+                )
+            }
         }.onFailure {
-            recordError("Failed to hook ContentResolver: ${it.message}", it)
+            val reason = DiagnosticSanitizer.formatThrowable(it)
+            hookHealth.record(HookHealthTracker.TARGET_CONTENT_RESOLVER, HookStatus.FAILED, reason)
+            recordError("Failed to hook ContentResolver: $reason", it)
         }
     }
 
@@ -938,8 +986,19 @@ internal class AccountIsolator(
             }
 
             hookCount.addAndGet(hooked)
+            if (hooked > 0) {
+                hookHealth.record(HookHealthTracker.TARGET_ACCOUNT_MANAGER, HookStatus.OK, "$hooked methods")
+            } else {
+                hookHealth.record(
+                    HookHealthTracker.TARGET_ACCOUNT_MANAGER,
+                    HookStatus.FAILED,
+                    "NoSuchMethodException: no AccountManager methods matched"
+                )
+            }
         }.onFailure {
-            recordError("Failed to hook AccountManager: ${it.message}", it)
+            val reason = DiagnosticSanitizer.formatThrowable(it)
+            hookHealth.record(HookHealthTracker.TARGET_ACCOUNT_MANAGER, HookStatus.FAILED, reason)
+            recordError("Failed to hook AccountManager: $reason", it)
         }
     }
 

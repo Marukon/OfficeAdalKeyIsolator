@@ -29,6 +29,7 @@ class MainHook : XposedModule() {
     private var providerVisible: Boolean? = null
     private val hookedClassLoaders = Collections.newSetFromMap(IdentityHashMap<ClassLoader, Boolean>())
     private val msalHookLabels = CopyOnWriteArraySet<String>()
+    private val hookHealth = HookHealthTracker()
 
     private val bootHookCount = AtomicInteger(0)
     private val msalHookCount = AtomicInteger(0)
@@ -55,6 +56,7 @@ class MainHook : XposedModule() {
     private val accountIsolator: AccountIsolator by lazy {
         AccountIsolator(
             module = this,
+            hookHealth = hookHealth,
             logBoth = { priority, msg, tr -> logBoth(priority, msg, tr) },
             recordError = { msg, tr -> recordError(msg, tr) },
             onFirstIntercept = { reportStatusAsync(targetPackage) }
@@ -186,7 +188,8 @@ class MainHook : XposedModule() {
             putString(StatusProvider.KEY_PROCESS_NAME, Application.getProcessName())
             putString(StatusProvider.KEY_VERSION_NAME, cachedVersionName)
             putString(StatusProvider.KEY_HOOK_DETAILS, "KeyStore=${bootHookCount.get()} | MSAL=[$msalSummary]")
-            putString(StatusProvider.KEY_ERROR, lastError.orEmpty())
+            putString(StatusProvider.KEY_ERROR, DiagnosticSanitizer.sanitizeError(lastError))
+            putString(StatusProvider.KEY_HOOK_HEALTH, hookHealth.serialize())
             putBoolean(
                 StatusProvider.KEY_ACCOUNT_ISOLATION_ENABLED,
                 isolationMode == IsolationMode.FULL_ISOLATION
@@ -243,8 +246,12 @@ class MainHook : XposedModule() {
     }
 
     private fun recordError(msg: String, tr: Throwable? = null) {
-        lastError = if (lastError.isNullOrEmpty()) msg else "$lastError; $msg"
-        logBoth(Log.ERROR, msg, tr)
+        val sanitizedMsg = DiagnosticSanitizer.sanitizeError(msg)
+        if (sanitizedMsg.isNotEmpty()) {
+            val combined = if (lastError.isNullOrEmpty()) sanitizedMsg else "$lastError; $sanitizedMsg"
+            lastError = DiagnosticSanitizer.sanitizeError(combined)
+        }
+        logBoth(Log.ERROR, sanitizedMsg.ifEmpty { msg }, tr)
     }
 
     private fun hookAndroidKeyStore(isolatedAlias: String) {
@@ -252,15 +259,21 @@ class MainHook : XposedModule() {
             val aliasMethods = KeyStore::class.java.declaredMethods.filter { m ->
                 m.name in KEYSTORE_ALIAS_METHODS && m.parameterTypes.firstOrNull() == String::class.java
             }
+            if (aliasMethods.isEmpty()) {
+                throw NoSuchMethodException("No java.security.KeyStore alias methods matched")
+            }
             aliasMethods.forEach { method ->
                 hook(method).intercept { chain ->
                     proceedWithReplacedAlias(chain, 0, isolatedAlias, requireAndroidKeyStore = true)
                 }
             }
             bootHookCount.addAndGet(aliasMethods.size)
+            hookHealth.record(HookHealthTracker.TARGET_KEYSTORE, HookStatus.OK, "${aliasMethods.size} methods")
             logBoth(Log.INFO, "Hooked KeyStore (${aliasMethods.size} methods) -> $isolatedAlias")
         }.onFailure {
-            recordError("Failed to hook java.security.KeyStore: ${it.message}", it)
+            val reason = DiagnosticSanitizer.formatThrowable(it)
+            hookHealth.record(HookHealthTracker.TARGET_KEYSTORE, HookStatus.FAILED, reason)
+            recordError("Failed to hook java.security.KeyStore: $reason", it)
         }
 
         runCatching {
@@ -268,15 +281,21 @@ class MainHook : XposedModule() {
             val ctors = keyGenBuilder.declaredConstructors.filter { c ->
                 c.parameterTypes.firstOrNull() == String::class.java
             }
+            if (ctors.isEmpty()) {
+                throw NoSuchMethodException("No KeyGenParameterSpec.Builder constructors matched")
+            }
             ctors.forEach { ctor ->
                 hook(ctor).intercept { chain ->
                     proceedWithReplacedAlias(chain, 0, isolatedAlias)
                 }
             }
             bootHookCount.addAndGet(ctors.size)
+            hookHealth.record(HookHealthTracker.TARGET_KEYGEN_BUILDER, HookStatus.OK, "${ctors.size} ctors")
             logBoth(Log.INFO, "Hooked KeyGenParameterSpec.Builder (${ctors.size} ctors)")
         }.onFailure {
-            recordError("Failed to hook KeyGenParameterSpec.Builder: ${it.message}", it)
+            val reason = DiagnosticSanitizer.formatThrowable(it)
+            hookHealth.record(HookHealthTracker.TARGET_KEYGEN_BUILDER, HookStatus.FAILED, reason)
+            recordError("Failed to hook KeyGenParameterSpec.Builder: $reason", it)
         }
 
         runCatching {
@@ -287,9 +306,21 @@ class MainHook : XposedModule() {
                 proceedWithReplacedAlias(chain, 0, isolatedAlias)
             }
             bootHookCount.incrementAndGet()
+            hookHealth.record(HookHealthTracker.TARGET_KEYPAIR_BUILDER, HookStatus.OK, "1 method")
             logBoth(Log.INFO, "Hooked KeyPairGeneratorSpec.Builder.setAlias")
         }.onFailure {
-            logBoth(Log.WARN, "KeyPairGeneratorSpec.Builder.setAlias unavailable", it)
+            if (it is ClassNotFoundException || it is NoClassDefFoundError || it is NoSuchMethodException) {
+                hookHealth.record(
+                    HookHealthTracker.TARGET_KEYPAIR_BUILDER,
+                    HookStatus.FALLBACK,
+                    "${it.javaClass.simpleName} (legacy API unavailable)"
+                )
+                logBoth(Log.WARN, "KeyPairGeneratorSpec.Builder.setAlias unavailable", it)
+            } else {
+                val reason = DiagnosticSanitizer.formatThrowable(it)
+                hookHealth.record(HookHealthTracker.TARGET_KEYPAIR_BUILDER, HookStatus.FAILED, reason)
+                recordError("Failed to hook KeyPairGeneratorSpec.Builder.setAlias: $reason", it)
+            }
         }
     }
 
@@ -319,54 +350,117 @@ class MainHook : XposedModule() {
         }
 
         var count = 0
+        val outcomes = LinkedHashMap<String, MsalHookOutcome>()
 
-        runCatching {
-            val factoryClass = classLoader.loadClass(CLS_PROVIDER_FACTORY)
-            val createMethod = factoryClass.getDeclaredMethod(
-                "create",
-                String::class.java,
-                String::class.java,
-                Context::class.java
-            )
-            hook(createMethod).intercept { chain ->
-                proceedWithReplacedAlias(chain, 0, isolatedAlias)
-            }
-            msalHookLabels.add("Factory.create")
-            count++
+        val factoryClass = try {
+            classLoader.loadClass(CLS_PROVIDER_FACTORY)
+        } catch (t: ClassNotFoundException) {
+            outcomes[HookHealthTracker.TARGET_MSAL_FACTORY] = MsalHookOutcome.ClassMissing(t)
+            null
+        } catch (t: NoClassDefFoundError) {
+            outcomes[HookHealthTracker.TARGET_MSAL_FACTORY] = MsalHookOutcome.ClassMissing(t)
+            null
         }
-
-        runCatching {
-            val providerClass = classLoader.loadClass(CLS_KEYSTORE_PROVIDER)
-            providerClass.declaredConstructors.filter { c ->
-                val types = c.parameterTypes
-                types.size >= 2 && types[0] == Context::class.java && types[1] == String::class.java
-            }.forEach { ctor ->
-                hook(ctor).intercept { chain ->
-                    proceedWithReplacedAlias(chain, 1, isolatedAlias)
-                }
-                msalHookLabels.add("KeyStoreProvider(ctor)")
-                count++
-            }
-            count += hookGetAliasMethod(providerClass, isolatedAlias, "KeyStoreProvider")
-        }
-
-        runCatching {
-            val wrappedClass = classLoader.loadClass(CLS_WRAPPED_PROVIDER)
-            wrappedClass.declaredConstructors.filter { c ->
-                c.parameterTypes.firstOrNull() == String::class.java
-            }.forEach { ctor ->
-                hook(ctor).intercept { chain ->
+        if (factoryClass != null) {
+            runCatching {
+                val createMethod = factoryClass.getDeclaredMethod(
+                    "create",
+                    String::class.java,
+                    String::class.java,
+                    Context::class.java
+                )
+                hook(createMethod).intercept { chain ->
                     proceedWithReplacedAlias(chain, 0, isolatedAlias)
                 }
-                msalHookLabels.add("WrappedProvider(ctor)")
+                msalHookLabels.add("Factory.create")
                 count++
+                outcomes[HookHealthTracker.TARGET_MSAL_FACTORY] = MsalHookOutcome.Succeeded("1 method")
+            }.onFailure {
+                outcomes[HookHealthTracker.TARGET_MSAL_FACTORY] = MsalHookOutcome.Failed(it)
             }
-            count += hookGetAliasMethod(wrappedClass, isolatedAlias, "WrappedProvider")
+        }
+
+        val providerClass = try {
+            classLoader.loadClass(CLS_KEYSTORE_PROVIDER)
+        } catch (t: ClassNotFoundException) {
+            outcomes[HookHealthTracker.TARGET_MSAL_KEYSTORE_PROVIDER] = MsalHookOutcome.ClassMissing(t)
+            null
+        } catch (t: NoClassDefFoundError) {
+            outcomes[HookHealthTracker.TARGET_MSAL_KEYSTORE_PROVIDER] = MsalHookOutcome.ClassMissing(t)
+            null
+        }
+        if (providerClass != null) {
+            runCatching {
+                var providerHooks = 0
+                providerClass.declaredConstructors.filter { c ->
+                    val types = c.parameterTypes
+                    types.size >= 2 && types[0] == Context::class.java && types[1] == String::class.java
+                }.forEach { ctor ->
+                    hook(ctor).intercept { chain ->
+                        proceedWithReplacedAlias(chain, 1, isolatedAlias)
+                    }
+                    msalHookLabels.add("KeyStoreProvider(ctor)")
+                    providerHooks++
+                }
+                providerHooks += hookGetAliasMethod(providerClass, isolatedAlias, "KeyStoreProvider")
+                if (providerHooks > 0) {
+                    count += providerHooks
+                    outcomes[HookHealthTracker.TARGET_MSAL_KEYSTORE_PROVIDER] =
+                        MsalHookOutcome.Succeeded("$providerHooks hooks")
+                } else {
+                    outcomes[HookHealthTracker.TARGET_MSAL_KEYSTORE_PROVIDER] =
+                        MsalHookOutcome.Failed(NoSuchMethodException("No KeyStoreProvider ctor or getAlias()"))
+                }
+            }.onFailure {
+                outcomes[HookHealthTracker.TARGET_MSAL_KEYSTORE_PROVIDER] = MsalHookOutcome.Failed(it)
+            }
+        }
+
+        val wrappedClass = try {
+            classLoader.loadClass(CLS_WRAPPED_PROVIDER)
+        } catch (t: ClassNotFoundException) {
+            outcomes[HookHealthTracker.TARGET_MSAL_WRAPPED_PROVIDER] = MsalHookOutcome.ClassMissing(t)
+            null
+        } catch (t: NoClassDefFoundError) {
+            outcomes[HookHealthTracker.TARGET_MSAL_WRAPPED_PROVIDER] = MsalHookOutcome.ClassMissing(t)
+            null
+        }
+        if (wrappedClass != null) {
+            runCatching {
+                var wrappedHooks = 0
+                wrappedClass.declaredConstructors.filter { c ->
+                    c.parameterTypes.firstOrNull() == String::class.java
+                }.forEach { ctor ->
+                    hook(ctor).intercept { chain ->
+                        proceedWithReplacedAlias(chain, 0, isolatedAlias)
+                    }
+                    msalHookLabels.add("WrappedProvider(ctor)")
+                    wrappedHooks++
+                }
+                wrappedHooks += hookGetAliasMethod(wrappedClass, isolatedAlias, "WrappedProvider")
+                if (wrappedHooks > 0) {
+                    count += wrappedHooks
+                    outcomes[HookHealthTracker.TARGET_MSAL_WRAPPED_PROVIDER] =
+                        MsalHookOutcome.Succeeded("$wrappedHooks hooks")
+                } else {
+                    outcomes[HookHealthTracker.TARGET_MSAL_WRAPPED_PROVIDER] =
+                        MsalHookOutcome.Failed(NoSuchMethodException("No WrappedProvider ctor or getAlias()"))
+                }
+            }.onFailure {
+                outcomes[HookHealthTracker.TARGET_MSAL_WRAPPED_PROVIDER] = MsalHookOutcome.Failed(it)
+            }
         }
 
         if (count > 0) {
             msalHookCount.addAndGet(count)
             logBoth(Log.INFO, "Hooked $count MSAL KeyProvider entry points for $pkg -> $isolatedAlias")
+        }
+
+        hookHealth.recordMsalOutcomes(
+            outcomes = outcomes,
+            anyMsalHookActive = msalHookCount.get() > 0 || count > 0,
+        ) { target, tr, reason ->
+            recordError("MSAL $target hook failed: $reason", tr)
         }
 
         if (isolationMode != IsolationMode.OFF) {

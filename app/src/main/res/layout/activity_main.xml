@@ -33,25 +33,47 @@
                 android:orientation="horizontal">
 
                 <TextView
-                    android:layout_width="wrap_content"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="@string/app_name"
                     android:textColor="@color/text_primary"
-                    android:textSize="21sp"
+                    android:textSize="19sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/tvVersionBadge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_marginEnd="6dp"
                     android:background="@drawable/bg_pill"
-                    android:paddingHorizontal="9dp"
+                    android:paddingHorizontal="8dp"
                     android:paddingVertical="3dp"
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnExportReport"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginEnd="6dp"
+                android:contentDescription="@string/btn_export_report_desc"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
+                android:text="@string/btn_export_report"
+                android:textSize="12sp"
+                app:cornerRadius="19dp"
+                app:icon="@drawable/ic_share"
+                app:iconPadding="4dp"
+                app:iconSize="15dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnRefresh"
@@ -61,13 +83,13 @@
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="12dp"
+                android:paddingHorizontal="10dp"
                 android:text="@string/btn_refresh"
                 android:textSize="12sp"
                 app:cornerRadius="19dp"
                 app:icon="@drawable/ic_refresh"
-                app:iconPadding="5dp"
-                app:iconSize="16dp" />
+                app:iconPadding="4dp"
+                app:iconSize="15dp" />
         </LinearLayout>
 
         <!-- Hero Overview Card -->
