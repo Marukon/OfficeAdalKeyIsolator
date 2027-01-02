@@ -98,7 +98,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:maxLines="1"
+                    android:lineSpacingExtra="1dp"
+                    android:maxLines="2"
                     android:textColor="@color/text_muted"
                     android:textSize="11.5sp" />
             </LinearLayout>
@@ -126,6 +127,27 @@
                     android:textSize="10.5sp" />
             </LinearLayout>
         </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnQuickAppInfo"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_gravity="end"
+            android:layout_marginTop="10dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:paddingHorizontal="12dp"
+            android:text="@string/btn_app_info"
+            android:textColor="@color/status_warn_fg"
+            android:textSize="12sp"
+            android:visibility="gone"
+            app:cornerRadius="10dp"
+            app:icon="@drawable/ic_open_settings"
+            app:iconPadding="5dp"
+            app:iconSize="15dp"
+            app:iconTint="@color/status_warn_fg"
+            app:strokeColor="@color/status_warn_fg" />
 
         <!-- Expandable Diagnostics Drawer -->
         <LinearLayout
