@@ -13,8 +13,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.transition.TransitionManager
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.FrameLayout
@@ -38,6 +40,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : AppCompatActivity() {
 
@@ -68,6 +71,10 @@ class MainActivity : AppCompatActivity() {
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val compatCacheStore = CompatCache<CompatCheckResult>()
+    private val refreshCoalescer = RefreshCoalescer { req, onComplete ->
+        executeRefresh(req, onComplete)
+    }
 
     @Volatile
     private var xposedService: XposedService? = null
@@ -135,7 +142,7 @@ class MainActivity : AppCompatActivity() {
         tvVersionBadge.text = "v${BuildConfig.VERSION_NAME}"
         tintPill(tvVersionBadge, R.color.surface_tonal, R.color.text_secondary)
 
-        btnRefresh.setOnClickListener { refreshAll(pingRunning = true) }
+        btnRefresh.setOnClickListener { refreshAll(pingRunning = true, retryIncomplete = true) }
         btnRequestScope.setOnClickListener { requestMissingScopes() }
         btnPresetAllShared.setOnClickListener { applyPreset(isolateAll = false) }
         btnPresetAllIsolated.setOnClickListener { applyPreset(isolateAll = true) }
@@ -163,6 +170,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 }.getOrDefault(emptySet())
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     isolatedPackages.clear()
                     isolatedPackages.addAll(loaded)
                     updateHeaderStatus(service)
@@ -173,6 +181,7 @@ class MainActivity : AppCompatActivity() {
             override fun onServiceDied(service: XposedService) {
                 xposedService = null
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     showDisconnected()
                     renderCards()
                 }
@@ -211,6 +220,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        refreshCoalescer.cancel()
+        mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
     }
 
@@ -327,32 +338,71 @@ class MainActivity : AppCompatActivity() {
         service.requestScope(missing, object : XposedService.OnScopeEventListener {
             override fun onScopeRequestApproved(approved: MutableList<String>) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     updateHeaderStatus(service)
                     renderCards()
                 }
             }
 
             override fun onScopeRequestFailed(message: String) {
-                runOnUiThread { renderCards() }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    renderCards()
+                }
             }
         })
     }
 
-    private fun refreshAll(pingRunning: Boolean) {
-        executor.execute {
-            val results = LinkedHashMap<String, CompatCheckResult>()
-            for ((pkg, _) in TARGET_PACKAGES) {
-                results[pkg] = inspectTargetCompatibility(pkg)
-            }
-            compatCache = results
-            mainHandler.post {
-                val service = xposedService
-                if (service != null) updateHeaderStatus(service) else showDisconnected()
-                if (pingRunning) {
-                    pingInstalledTargets(results)
+    private fun refreshAll(pingRunning: Boolean, retryIncomplete: Boolean = false) {
+        refreshCoalescer.request(
+            RefreshRequest(
+                pingRunning = pingRunning,
+                retryIncomplete = retryIncomplete,
+            )
+        )
+    }
+
+    private fun executeRefresh(request: RefreshRequest, onComplete: () -> Unit) {
+        try {
+            executor.execute {
+                try {
+                    val startMs = SystemClock.elapsedRealtime()
+                    val results = LinkedHashMap<String, CompatCheckResult>(TARGET_PACKAGES.size)
+                    var cacheHits = 0
+                    var cacheMisses = 0
+                    var notInstalled = 0
+                    for ((pkg, _) in TARGET_PACKAGES) {
+                        val resolved = inspectTargetCompatibility(pkg, request.retryIncomplete)
+                        results[pkg] = resolved.value
+                        when {
+                            !resolved.value.installed -> notInstalled++
+                            resolved.fromCache -> cacheHits++
+                            else -> cacheMisses++
+                        }
+                    }
+                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    Log.d(
+                        TAG,
+                        "refreshAll completed in ${elapsedMs}ms " +
+                            "(hits=$cacheHits, misses=$cacheMisses, notInstalled=$notInstalled, " +
+                            "ping=${request.pingRunning}, retryIncomplete=${request.retryIncomplete})"
+                    )
+                    mainHandler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        compatCache = results
+                        val service = xposedService
+                        if (service != null) updateHeaderStatus(service) else showDisconnected()
+                        if (request.pingRunning) {
+                            pingInstalledTargets(results)
+                        }
+                        renderCards()
+                    }
+                } finally {
+                    onComplete()
                 }
-                renderCards()
             }
+        } catch (_: RejectedExecutionException) {
+            onComplete()
         }
     }
 
@@ -377,6 +427,7 @@ class MainActivity : AppCompatActivity() {
                     null,
                     object : BroadcastReceiver() {
                         override fun onReceive(context: Context?, intent: Intent?) {
+                            if (isFinishing || isDestroyed) return
                             if (resultCode == RESULT_OK) {
                                 if (!OfficePackageVerifier.isVerifiedOfficePackage(packageManager, pkg)) return
                                 val extras = getResultExtras(false)
@@ -396,52 +447,88 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun inspectTargetCompatibility(pkg: String): CompatCheckResult {
+    private fun inspectTargetCompatibility(
+        pkg: String,
+        retryIncomplete: Boolean = false,
+    ): ResolveResult<CompatCheckResult> {
         val pm = packageManager
         val appInfo = try {
             pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
         } catch (_: Throwable) {
             null
-        } ?: return CompatCheckResult(installed = false)
-
-        val pkgInfo = try {
-            pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
-        } catch (_: Throwable) {
+        }
+        val pkgInfo = if (appInfo != null) {
+            try {
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
             null
         }
-        val versionName = pkgInfo?.versionName.orEmpty()
-        val appIcon = runCatching { pm.getApplicationIcon(appInfo) }.getOrNull()
 
-        if (!OfficePackageVerifier.isVerifiedOfficePackage(pm, pkg)) {
-            return CompatCheckResult(
-                installed = true,
-                signatureVerified = false,
-                uid = appInfo.uid,
-                versionName = versionName,
-                appIcon = appIcon,
-                matchedItems = 0,
-                totalItems = 4,
-                variantLabel = "签名未通过校验",
-                missingDetails = listOf("未通过微软官方签名校验，已拒绝检测代码与接收状态回执")
+        val meta = appInfo?.let { info ->
+            InstalledPackageMeta(
+                fingerprint = pkgInfo?.let {
+                    PackageFingerprint(
+                        uid = info.uid,
+                        longVersionCode = it.longVersionCode,
+                        lastUpdateTime = it.lastUpdateTime,
+                    )
+                },
+                uid = info.uid,
+                versionName = pkgInfo?.versionName.orEmpty(),
             )
         }
 
-        val apkPaths = buildList {
-            appInfo.sourceDir?.let(::add)
-            appInfo.splitSourceDirs?.let(::addAll)
-        }
-        val inspection = DexCompatibilityInspector.inspectApkPaths(apkPaths)
+        return compatCacheStore.resolve(
+            pkg = pkg,
+            meta = meta,
+            retryIncomplete = retryIncomplete,
+            isIncomplete = { !it.signatureVerified || it.matchedItems < it.totalItems },
+            notInstalledResult = { CompatCheckResult(installed = false) },
+            inspect = { installedMeta ->
+                val resolvedAppInfo = appInfo!!
+                val appIcon = runCatching { pm.getApplicationIcon(resolvedAppInfo) }.getOrNull()
 
-        return CompatCheckResult(
-            installed = true,
-            signatureVerified = true,
-            uid = appInfo.uid,
-            versionName = versionName,
-            appIcon = appIcon,
-            matchedItems = inspection.matchedItems,
-            totalItems = inspection.totalItems,
-            variantLabel = inspection.variantLabel,
-            missingDetails = inspection.missingDetails
+                if (!OfficePackageVerifier.isVerifiedOfficePackage(pm, pkg)) {
+                    InspectionOutcome(
+                        result = CompatCheckResult(
+                            installed = true,
+                            signatureVerified = false,
+                            uid = installedMeta.uid,
+                            versionName = installedMeta.versionName,
+                            appIcon = appIcon,
+                            matchedItems = 0,
+                            totalItems = 4,
+                            variantLabel = "签名未通过校验",
+                            missingDetails = listOf("未通过微软官方签名校验，已拒绝检测代码与接收状态回执")
+                        ),
+                        cacheable = false,
+                    )
+                } else {
+                    val apkPaths = buildList {
+                        resolvedAppInfo.sourceDir?.let(::add)
+                        resolvedAppInfo.splitSourceDirs?.let(::addAll)
+                    }
+                    val inspection = DexCompatibilityInspector.inspectApkPaths(apkPaths)
+
+                    InspectionOutcome(
+                        result = CompatCheckResult(
+                            installed = true,
+                            signatureVerified = true,
+                            uid = installedMeta.uid,
+                            versionName = installedMeta.versionName,
+                            appIcon = appIcon,
+                            matchedItems = inspection.matchedItems,
+                            totalItems = inspection.totalItems,
+                            variantLabel = inspection.variantLabel,
+                            missingDetails = inspection.missingDetails
+                        ),
+                        cacheable = inspection.variantLabel.isNotEmpty(),
+                    )
+                }
+            }
         )
     }
 
@@ -877,6 +964,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val TAG = "MainActivity"
+
         private val TARGET_PACKAGES = listOf(
             "com.microsoft.office.officehubrow" to "Microsoft 365 (Copilot)",
             "com.microsoft.office.word" to "Microsoft Word",
