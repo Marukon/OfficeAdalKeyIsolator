@@ -1,5 +1,6 @@
 package io.github.marukon.adalkeyisolator
 
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -351,10 +352,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pingInstalledTargets(results: Map<String, CompatCheckResult>) {
+        val callerToken = runCatching {
+            PendingIntent.getBroadcast(
+                this,
+                0,
+                Intent().setPackage(packageName),
+                PendingIntent.FLAG_IMMUTABLE
+            )
+        }.getOrNull() ?: return
         for ((pkg, compat) in results) {
             if (!compat.installed) continue
             runCatching {
-                val intent = Intent(IsolationConfig.ACTION_PING).setPackage(pkg)
+                val intent = Intent(IsolationConfig.ACTION_PING)
+                    .setPackage(pkg)
+                    .putExtra(IsolationConfig.EXTRA_CALLER_TOKEN, callerToken)
                 sendOrderedBroadcast(
                     intent,
                     null,
