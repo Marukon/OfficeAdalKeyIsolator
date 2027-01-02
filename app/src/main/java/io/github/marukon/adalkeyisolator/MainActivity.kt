@@ -19,6 +19,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.ColorRes
@@ -40,6 +41,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var scrollRoot: ScrollView
     private lateinit var llRootContent: LinearLayout
     private lateinit var tvVersionBadge: TextView
     private lateinit var btnRefresh: MaterialButton
@@ -74,6 +76,7 @@ class MainActivity : AppCompatActivity() {
     private val isolatedPackages = LinkedHashSet<String>()
     private var compatCache: Map<String, CompatCheckResult> = emptyMap()
     private val expandedPackages = mutableSetOf<String>()
+    private var firstPendingCardView: View? = null
     private var uninstalledExpanded = false
     private var guideExpanded = false
     private var skipNextResumeRefresh = false
@@ -104,6 +107,7 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
+        scrollRoot = findViewById(R.id.scrollRoot)
         llRootContent = findViewById(R.id.llRootContent)
         tvVersionBadge = findViewById(R.id.tvVersionBadge)
         btnRefresh = findViewById(R.id.btnRefresh)
@@ -138,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         btnRequestScope.setOnClickListener { requestMissingScopes() }
         btnPresetAllShared.setOnClickListener { applyPreset(isolateAll = false) }
         btnPresetAllIsolated.setOnClickListener { applyPreset(isolateAll = true) }
+        cardRestartBanner.setOnClickListener { scrollToFirstPendingCard() }
 
         cardUninstalled.setOnClickListener {
             TransitionManager.beginDelayedTransition(llRootContent)
@@ -436,6 +441,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderCards() {
         llInstalledList.removeAllViews()
+        firstPendingCardView = null
         val service = xposedService
         val scope = runCatching { service?.scope }.getOrNull().orEmpty()
         val runningTargets: List<HookedTarget> = runCatching {
@@ -506,7 +512,13 @@ class MainActivity : AppCompatActivity() {
                 totalRewrites += rewrites
                 if (reportedIsoMode != "off") totalSsoBlocks += ssoBlocks
             }
-            if (compat.signatureVerified && (isoMismatch || (procTargets.isNotEmpty() && verMismatch))) {
+            val needsRestart = CardSummaryHelper.isPendingRestart(
+                signatureVerified = compat.signatureVerified,
+                isoMismatch = isoMismatch,
+                verMismatch = verMismatch,
+                isRunning = procTargets.isNotEmpty()
+            )
+            if (needsRestart) {
                 pendingRestartCount++
             }
 
@@ -543,56 +555,56 @@ class MainActivity : AppCompatActivity() {
                 verMismatch -> Triple(
                     HealthState.WARN,
                     "需重启刷新",
-                    "v$shortVer · 回执属于旧版 $reportedVer"
+                    CardSummaryHelper.formatVersionMismatchSummary(procTargets.isNotEmpty())
                 )
                 isoMismatch -> Triple(
                     HealthState.WARN,
                     "需重启生效",
-                    "v$shortVer · 策略变更为「${modeDisplayLabel(expectedMode)}」，请强行停止重启"
+                    CardSummaryHelper.formatIsoMismatchSummary(modeDisplayLabel(expectedMode))
                 )
                 procTargets.isNotEmpty() && receiptOk -> {
                     fullSuccessCount++
-                    val pidStr = procTargets.joinToString(",") { it.pid.toString() }
+                    val runningSummary = CardSummaryHelper.formatRunningHealthySummary(reportedIsoMode)
                     when (reportedIsoMode) {
                         "isolated" -> Triple(
                             HealthState.ISOLATED_OK,
                             "独立账户",
-                            "v$shortVer · PID $pidStr · 密钥 $rewrites · 拦截 $ssoBlocks"
+                            runningSummary
                         )
                         "peer_guard" -> Triple(
                             HealthState.FULL_SUCCESS,
                             "共享 · 防串号",
-                            "v$shortVer · PID $pidStr · 密钥 $rewrites · 隔离 $ssoBlocks"
+                            runningSummary
                         )
                         else -> Triple(
                             HealthState.FULL_SUCCESS,
                             "共享账户",
-                            "v$shortVer · PID $pidStr · 密钥改写 $rewrites 次"
+                            runningSummary
                         )
                     }
                 }
                 procTargets.isNotEmpty() && hasReceipt && bootHooks > 0 && msalHooks == 0 -> Triple(
                     HealthState.WARN,
                     "仅底层生效",
-                    "v$shortVer · KeyStore $bootHooks (MSAL 0)"
+                    CardSummaryHelper.formatRunningPartialHookSummary()
                 )
                 procTargets.isNotEmpty() -> Triple(
                     HealthState.READY,
                     "等待回执",
-                    "v$shortVer · PID ${procTargets.first().pid} · 点击刷新探测"
+                    CardSummaryHelper.formatWaitingReceiptSummary()
                 )
                 receiptOk -> {
                     fullSuccessCount++
                     Triple(
                         if (isConfiguredIsolated) HealthState.ISOLATED_OK else HealthState.READY,
                         if (isConfiguredIsolated) "独立账户 · 就绪" else "共享账户 · 就绪",
-                        "v$shortVer · 未运行 · 上次改写 $rewrites 次"
+                        CardSummaryHelper.formatIdleVerifiedSummary()
                     )
                 }
                 else -> Triple(
                     HealthState.READY,
                     if (isConfiguredIsolated) "独立账户 · 待启动" else "已勾选就绪",
-                    "v$shortVer · 打开一次即可验证"
+                    CardSummaryHelper.formatIdleReadySummary()
                 )
             }
 
@@ -606,6 +618,8 @@ class MainActivity : AppCompatActivity() {
             val llSwitchContainer = card.findViewById<LinearLayout>(R.id.llSwitchContainer)
             val swIsolateApp = card.findViewById<MaterialSwitch>(R.id.swIsolateApp)
             val tvSwitchLabel = card.findViewById<TextView>(R.id.tvSwitchLabel)
+            val llInlineRestartRow = card.findViewById<LinearLayout>(R.id.llInlineRestartRow)
+            val btnInlineAppInfo = card.findViewById<MaterialButton>(R.id.btnInlineAppInfo)
             val llDetails = card.findViewById<LinearLayout>(R.id.llDetails)
             val tvChipCompat = card.findViewById<TextView>(R.id.tvChipCompat)
             val tvChipKey = card.findViewById<TextView>(R.id.tvChipKey)
@@ -729,7 +743,7 @@ class MainActivity : AppCompatActivity() {
                     if (err.isNotEmpty()) add("Hook 报错: $err")
                     if (!compatOk) add("缺失签名 (${compat.matchedItems}/${compat.totalItems}): ${compat.missingDetails.joinToString(", ")}")
                     if (verMismatch) add("版本不一致: 回执为 $reportedVer，当前已安装 ${compat.versionName}")
-                    if (isoMismatch) add("策略待生效: 请点击下方「应用信息」强行停止 $label 并重新打开")
+                    if (isoMismatch) add("策略待生效: 请点击「应用信息」强行停止 $label 并重新打开")
                 }
             }
 
@@ -760,9 +774,16 @@ class MainActivity : AppCompatActivity() {
                     append(errorReasons.joinToString("\n"))
                 }
             }
+            llInlineRestartRow.visibility = if (needsRestart) View.VISIBLE else View.GONE
+            btnInlineAppInfo.setOnClickListener { openAppDetails(pkg) }
+            btnAppInfo.visibility = if (needsRestart) View.GONE else View.VISIBLE
             btnAppInfo.setOnClickListener { openAppDetails(pkg) }
             btnCopyReport.setOnClickListener {
                 copyToClipboard("OfficeAdalKeyIsolator Report", fullReportCopy, R.string.toast_report_copied)
+            }
+
+            if (needsRestart && firstPendingCardView == null) {
+                firstPendingCardView = card
             }
 
             val initiallyExpanded = pkg in expandedPackages
@@ -842,6 +863,26 @@ class MainActivity : AppCompatActivity() {
         "isolated" -> "独立账户"
         "peer_guard" -> "共享账户（防串号）"
         else -> "共享账户"
+    }
+
+    private fun scrollToFirstPendingCard() {
+        val target = firstPendingCardView ?: return
+        scrollRoot.post {
+            if (target.parent == null) return@post
+            val targetY = computeDescendantTop(target, llRootContent)
+            val topPaddingOffset = (12 * resources.displayMetrics.density).toInt()
+            scrollRoot.smoothScrollTo(0, (targetY - topPaddingOffset).coerceAtLeast(0))
+        }
+    }
+
+    private fun computeDescendantTop(view: View, ancestor: View): Int {
+        var top = 0
+        var current: View? = view
+        while (current != null && current !== ancestor) {
+            top += current.top
+            current = current.parent as? View
+        }
+        return top
     }
 
     private fun openAppDetails(pkg: String) {

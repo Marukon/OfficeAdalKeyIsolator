@@ -98,7 +98,8 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:ellipsize="end"
-                    android:maxLines="1"
+                    android:lineSpacingExtra="1dp"
+                    android:maxLines="2"
                     android:textColor="@color/text_muted"
                     android:textSize="11.5sp" />
             </LinearLayout>
@@ -125,6 +126,35 @@
                     android:textColor="@color/text_muted"
                     android:textSize="10.5sp" />
             </LinearLayout>
+        </LinearLayout>
+
+        <!-- Conditional Inline Restart Row -->
+        <LinearLayout
+            android:id="@+id/llInlineRestartRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:gravity="end|center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnInlineAppInfo"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:paddingHorizontal="12dp"
+                android:text="@string/btn_app_info"
+                android:textColor="@color/status_warn_fg"
+                android:textSize="12sp"
+                app:backgroundTint="@color/status_warn_bg"
+                app:cornerRadius="10dp"
+                app:icon="@drawable/ic_open_settings"
+                app:iconPadding="5dp"
+                app:iconSize="15dp"
+                app:iconTint="@color/status_warn_fg" />
         </LinearLayout>
 
         <!-- Expandable Diagnostics Drawer -->
