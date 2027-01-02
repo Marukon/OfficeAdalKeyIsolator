@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
 
     data class CompatCheckResult(
         val installed: Boolean,
+        val signatureVerified: Boolean = true,
         val uid: Int = -1,
         val versionName: String = "",
         val appIcon: Drawable? = null,
@@ -213,7 +214,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installedTargetPackages(): List<Pair<String, String>> =
-        TARGET_PACKAGES.filter { (pkg, _) -> compatCache[pkg]?.installed == true }
+        TARGET_PACKAGES.filter { (pkg, _) ->
+            val compat = compatCache[pkg]
+            compat?.installed == true && compat.signatureVerified
+        }
 
     private fun applyPreset(isolateAll: Boolean) {
         val service = xposedService
@@ -231,6 +235,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setPackageIsolated(pkg: String, isolated: Boolean): Boolean {
+        if (compatCache[pkg]?.signatureVerified != true) return false
         val service = xposedService
         if (service == null) {
             Toast.makeText(this, R.string.toast_connect_lsp_first, Toast.LENGTH_SHORT).show()
@@ -352,7 +357,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun pingInstalledTargets(results: Map<String, CompatCheckResult>) {
         for ((pkg, compat) in results) {
-            if (!compat.installed) continue
+            if (!compat.installed || !compat.signatureVerified) continue
+            if (!OfficePackageVerifier.isVerifiedOfficePackage(packageManager, pkg)) continue
             runCatching {
                 val intent = Intent(IsolationConfig.ACTION_PING).setPackage(pkg)
                 sendOrderedBroadcast(
@@ -361,6 +367,7 @@ class MainActivity : AppCompatActivity() {
                     object : BroadcastReceiver() {
                         override fun onReceive(context: Context?, intent: Intent?) {
                             if (resultCode == RESULT_OK) {
+                                if (!OfficePackageVerifier.isVerifiedOfficePackage(packageManager, pkg)) return
                                 val extras = getResultExtras(false)
                                 if (extras != null) {
                                     StatusProvider.saveReport(this@MainActivity, pkg, extras)
@@ -394,111 +401,37 @@ class MainActivity : AppCompatActivity() {
         val versionName = pkgInfo?.versionName.orEmpty()
         val appIcon = runCatching { pm.getApplicationIcon(appInfo) }.getOrNull()
 
-        val targetCtx = runCatching {
-            createPackageContext(
-                pkg,
-                Context.CONTEXT_INCLUDE_CODE or Context.CONTEXT_IGNORE_SECURITY
+        if (!OfficePackageVerifier.isVerifiedOfficePackage(pm, pkg)) {
+            return CompatCheckResult(
+                installed = true,
+                signatureVerified = false,
+                uid = appInfo.uid,
+                versionName = versionName,
+                appIcon = appIcon,
+                matchedItems = 0,
+                totalItems = 4,
+                variantLabel = "签名未通过校验",
+                missingDetails = listOf("未通过微软官方签名校验，已拒绝检测代码与接收状态回执")
             )
-        }.getOrNull()
-
-        val cl = targetCtx?.classLoader ?: return CompatCheckResult(
-            installed = true,
-            uid = appInfo.uid,
-            versionName = versionName,
-            appIcon = appIcon,
-            matchedItems = 0,
-            totalItems = 4,
-            missingDetails = listOf("无法加载目标 ClassLoader (createPackageContext 返回空)")
-        )
-
-        val missing = mutableListOf<String>()
-        var matched = 0
-        var usedR8Fallback = false
-
-        val hasFactory = runCatching {
-            val cls = cl.loadClass("com.microsoft.identity.common.crypto.KeyStoreBackedSecretKeyProviderFactory")
-            cls.getDeclaredMethod("create", String::class.java, String::class.java, Context::class.java)
-            true
-        }.getOrDefault(false)
-        val hasEncManager = runCatching {
-            cl.loadClass("com.microsoft.identity.common.crypto.AndroidAuthSdkStorageEncryptionManager")
-            true
-        }.getOrDefault(false)
-        if (hasFactory || hasEncManager) {
-            matched++
-            if (!hasFactory) usedR8Fallback = true
-        } else {
-            missing.add("KeyStoreBackedSecretKeyProviderFactory.create / AndroidAuthSdkStorageEncryptionManager")
         }
 
-        val providerCheck = inspectProviderClass(
-            cl = cl,
-            className = "com.microsoft.identity.common.crypto.KeyStoreBackedSecretKeyProvider",
-            ctorMatcher = { types -> types.size >= 2 && types[0] == Context::class.java && types[1] == String::class.java }
-        )
-        when (providerCheck) {
-            ProviderMatch.CTOR -> matched++
-            ProviderMatch.GET_ALIAS -> {
-                matched++
-                usedR8Fallback = true
-            }
-            ProviderMatch.MISSING -> missing.add("KeyStoreBackedSecretKeyProvider (ctor / getAlias)")
+        val apkPaths = buildList {
+            appInfo.sourceDir?.let(::add)
+            appInfo.splitSourceDirs?.let(::addAll)
         }
-
-        val wrappedCheck = inspectProviderClass(
-            cl = cl,
-            className = "com.microsoft.identity.common.crypto.AndroidWrappedKeyProvider",
-            ctorMatcher = { types -> types.firstOrNull() == String::class.java }
-        )
-        when (wrappedCheck) {
-            ProviderMatch.CTOR -> matched++
-            ProviderMatch.GET_ALIAS -> {
-                matched++
-                usedR8Fallback = true
-            }
-            ProviderMatch.MISSING -> missing.add("AndroidWrappedKeyProvider (ctor / getAlias)")
-        }
-
-        val storageHelperOk = runCatching {
-            cl.loadClass("com.microsoft.aad.adal.StorageHelper")
-            true
-        }.getOrDefault(false)
-        if (storageHelperOk) matched++ else missing.add("StorageHelper")
-
-        val variantLabel = when {
-            matched < 4 -> "兼容检测不完整 ($matched/4)"
-            usedR8Fallback -> "R8 精简签名 (getAlias + KeyStore)"
-            else -> "标准 MSAL 签名 (Factory + Ctor + getAlias)"
-        }
+        val inspection = DexCompatibilityInspector.inspectApkPaths(apkPaths)
 
         return CompatCheckResult(
             installed = true,
+            signatureVerified = true,
             uid = appInfo.uid,
             versionName = versionName,
             appIcon = appIcon,
-            matchedItems = matched,
-            totalItems = 4,
-            variantLabel = variantLabel,
-            missingDetails = missing
+            matchedItems = inspection.matchedItems,
+            totalItems = inspection.totalItems,
+            variantLabel = inspection.variantLabel,
+            missingDetails = inspection.missingDetails
         )
-    }
-
-    private enum class ProviderMatch { CTOR, GET_ALIAS, MISSING }
-
-    private fun inspectProviderClass(
-        cl: ClassLoader,
-        className: String,
-        ctorMatcher: (Array<Class<*>>) -> Boolean
-    ): ProviderMatch {
-        val cls = runCatching { cl.loadClass(className) }.getOrNull() ?: return ProviderMatch.MISSING
-        if (cls.declaredConstructors.any { ctorMatcher(it.parameterTypes) }) {
-            return ProviderMatch.CTOR
-        }
-        val hasGetAlias = runCatching {
-            val m = cls.getDeclaredMethod("getAlias")
-            m.returnType == String::class.java
-        }.getOrDefault(false)
-        return if (hasGetAlias) ProviderMatch.GET_ALIAS else ProviderMatch.MISSING
     }
 
     private fun renderCards() {
@@ -522,9 +455,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val canToggle = service != null && installedList.isNotEmpty()
+        val verifiedInstalledList = installedList.filter { (pkg, _) ->
+            compatCache[pkg]?.signatureVerified == true
+        }
+        val canToggle = service != null && verifiedInstalledList.isNotEmpty()
         btnPresetAllShared.isEnabled = canToggle && isolatedPackages.isNotEmpty()
-        btnPresetAllIsolated.isEnabled = canToggle && installedList.any { (pkg, _) -> pkg !in isolatedPackages }
+        btnPresetAllIsolated.isEnabled = canToggle && verifiedInstalledList.any { (pkg, _) -> pkg !in isolatedPackages }
 
         val expectedPeerSig = IsolationConfig.formatPeerSignature(isolatedPackages)
         var fullSuccessCount = 0
@@ -539,42 +475,51 @@ class MainActivity : AppCompatActivity() {
                 it.processName == pkg || it.processName.startsWith("$pkg:")
             }
 
-            val updatedAt = statusPrefs.getLong("${pkg}_updated_at", 0L)
+            val updatedAt = if (compat.signatureVerified) statusPrefs.getLong("${pkg}_updated_at", 0L) else 0L
             val hasReceipt = updatedAt > 0L
-            val bootHooks = statusPrefs.getInt("${pkg}_boot_hooks", 0)
-            val msalHooks = statusPrefs.getInt("${pkg}_msal_hooks", 0)
-            val rewrites = statusPrefs.getInt("${pkg}_rewrite_count", 0)
-            val reportedVer = statusPrefs.getString("${pkg}_version", "").orEmpty()
-            val hookDetails = statusPrefs.getString("${pkg}_hook_details", "").orEmpty()
-            val err = statusPrefs.getString("${pkg}_error", "").orEmpty()
-            val reportedIsoMode = statusPrefs.getString("${pkg}_isolation_mode", "").orEmpty().ifEmpty {
-                if (statusPrefs.getBoolean("${pkg}_account_isolation_enabled", false)) "isolated" else "off"
+            val bootHooks = if (hasReceipt) statusPrefs.getInt("${pkg}_boot_hooks", 0) else 0
+            val msalHooks = if (hasReceipt) statusPrefs.getInt("${pkg}_msal_hooks", 0) else 0
+            val rewrites = if (hasReceipt) statusPrefs.getInt("${pkg}_rewrite_count", 0) else 0
+            val reportedVer = if (hasReceipt) statusPrefs.getString("${pkg}_version", "").orEmpty() else ""
+            val hookDetails = if (hasReceipt) statusPrefs.getString("${pkg}_hook_details", "").orEmpty() else ""
+            val err = if (hasReceipt) statusPrefs.getString("${pkg}_error", "").orEmpty() else ""
+            val reportedIsoMode = if (hasReceipt) {
+                statusPrefs.getString("${pkg}_isolation_mode", "").orEmpty().ifEmpty {
+                    if (statusPrefs.getBoolean("${pkg}_account_isolation_enabled", false)) "isolated" else "off"
+                }
+            } else {
+                "off"
             }
-            val reportedPeersSig = statusPrefs.getString("${pkg}_isolated_peers_sig", "").orEmpty()
-            val ssoHooks = statusPrefs.getInt("${pkg}_sso_hooks", 0)
-            val ssoBlocks = statusPrefs.getInt("${pkg}_sso_blocks", 0)
-            val ssoDetails = statusPrefs.getString("${pkg}_sso_details", "").orEmpty()
+            val reportedPeersSig = if (hasReceipt) statusPrefs.getString("${pkg}_isolated_peers_sig", "").orEmpty() else ""
+            val ssoHooks = if (hasReceipt) statusPrefs.getInt("${pkg}_sso_hooks", 0) else 0
+            val ssoBlocks = if (hasReceipt) statusPrefs.getInt("${pkg}_sso_blocks", 0) else 0
+            val ssoDetails = if (hasReceipt) statusPrefs.getString("${pkg}_sso_details", "").orEmpty() else ""
 
             val expectedMode = IsolationConfig.computeMode(pkg, isolatedPackages)
-            val isConfiguredIsolated = pkg in isolatedPackages
+            val isConfiguredIsolated = compat.signatureVerified && pkg in isolatedPackages
             val verMismatch = hasReceipt && reportedVer.isNotEmpty() && compat.versionName.isNotEmpty() && reportedVer != compat.versionName
             val modeMismatch = reportedIsoMode != expectedMode.wireValue ||
                 (expectedMode == IsolationMode.PEER_GUARD && reportedPeersSig != expectedPeerSig)
-            val isoMismatch = service != null && procTargets.isNotEmpty() && hasReceipt && !verMismatch && modeMismatch
+            val isoMismatch = compat.signatureVerified && service != null && procTargets.isNotEmpty() && hasReceipt && !verMismatch && modeMismatch
 
-            if (hasReceipt && !verMismatch) {
+            if (compat.signatureVerified && hasReceipt && !verMismatch) {
                 totalRewrites += rewrites
                 if (reportedIsoMode != "off") totalSsoBlocks += ssoBlocks
             }
-            if (isoMismatch || (procTargets.isNotEmpty() && verMismatch)) {
+            if (compat.signatureVerified && (isoMismatch || (procTargets.isNotEmpty() && verMismatch))) {
                 pendingRestartCount++
             }
 
-            val receiptOk = hasReceipt && err.isEmpty() && !verMismatch && bootHooks > 0 && msalHooks > 0
-            val compatOk = compat.matchedItems == compat.totalItems
+            val receiptOk = compat.signatureVerified && hasReceipt && err.isEmpty() && !verMismatch && bootHooks > 0 && msalHooks > 0
+            val compatOk = compat.signatureVerified && compat.matchedItems == compat.totalItems
             val shortVer = compat.versionName.ifEmpty { "?" }
 
             val (state, badgeText, summarySub) = when {
+                !compat.signatureVerified -> Triple(
+                    HealthState.ERROR,
+                    "签名不受信任",
+                    "v$shortVer · 非微软官方签名，已拒绝加载与通信"
+                )
                 service == null -> Triple(
                     HealthState.DISCONNECTED,
                     "未连接 LSP",
@@ -694,12 +639,12 @@ class MainActivity : AppCompatActivity() {
             vDot.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, fgRes))
 
             swIsolateApp.setOnCheckedChangeListener(null)
-            swIsolateApp.isEnabled = service != null
+            swIsolateApp.isEnabled = service != null && compat.signatureVerified
             swIsolateApp.isChecked = isConfiguredIsolated
             tvSwitchLabel.setTextColor(
                 ContextCompat.getColor(
                     this,
-                    if (isConfiguredIsolated && service != null) R.color.status_iso_fg else R.color.text_muted
+                    if (isConfiguredIsolated && service != null && compat.signatureVerified) R.color.status_iso_fg else R.color.text_muted
                 )
             )
             var revertingSwitch = false
@@ -707,19 +652,23 @@ class MainActivity : AppCompatActivity() {
                 if (revertingSwitch) return@setOnCheckedChangeListener
                 if (!setPackageIsolated(pkg, checked)) {
                     revertingSwitch = true
-                    swIsolateApp.isChecked = pkg in isolatedPackages
+                    swIsolateApp.isChecked = compat.signatureVerified && pkg in isolatedPackages
                     revertingSwitch = false
                 }
             }
             llSwitchContainer.setOnClickListener {
                 if (swIsolateApp.isEnabled) {
                     swIsolateApp.toggle()
-                } else {
+                } else if (compat.signatureVerified) {
                     Toast.makeText(this, R.string.toast_connect_lsp_first, Toast.LENGTH_SHORT).show()
                 }
             }
 
-            tvChipCompat.text = "兼容 ${compat.matchedItems}/${compat.totalItems}"
+            tvChipCompat.text = if (!compat.signatureVerified) {
+                "签名未通过"
+            } else {
+                "兼容 ${compat.matchedItems}/${compat.totalItems}"
+            }
             tvChipKey.text = "密钥改写 $rewrites"
             tvChipSso.text = when (reportedIsoMode) {
                 "isolated" -> "独立拦截 $ssoBlocks"
@@ -733,12 +682,13 @@ class MainActivity : AppCompatActivity() {
                 procTargets.isNotEmpty() -> "运行中 [" + procTargets.joinToString(", ") { "${it.pid} (${it.state.name})" } + "]"
                 else -> "当前未运行（冷启动按作用域注入）"
             }
-            val compatText = if (compatOk) {
-                "${compat.matchedItems}/${compat.totalItems} · ${compat.variantLabel}"
-            } else {
-                "${compat.matchedItems}/${compat.totalItems} 部分缺失"
+            val compatText = when {
+                !compat.signatureVerified -> "未通过微软官方签名校验（已阻止代码解析）"
+                compatOk -> "${compat.matchedItems}/${compat.totalItems} · ${compat.variantLabel}"
+                else -> "${compat.matchedItems}/${compat.totalItems} 部分缺失"
             }
             val accountIsoText = when {
+                !compat.signatureVerified -> "已禁用（非微软官方签名应用）"
                 isoMismatch -> "配置已变更（目标=${modeDisplayLabel(expectedMode)}，运行中=${wireModeDisplayLabel(reportedIsoMode)}），请强行停止重启"
                 hasReceipt && reportedIsoMode != "off" -> {
                     val ssoSuffix = if (ssoDetails.isNotEmpty()) " [$ssoDetails]" else ""
@@ -746,7 +696,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 else -> "${modeDisplayLabel(expectedMode)}（冷启动生效）"
             }
-            val receiptText = if (hasReceipt) {
+            val receiptText = if (!compat.signatureVerified) {
+                "已拦截（非微软官方签名应用不可上报回执）"
+            } else if (hasReceipt) {
                 val t = timeFmt.format(Date(updatedAt))
                 val detailSuffix = if (hookDetails.isNotEmpty()) "\n挂载详情: $hookDetails" else ""
                 when {
@@ -771,18 +723,23 @@ class MainActivity : AppCompatActivity() {
             tvDetailMeta.text = detailText
 
             val errorReasons = buildList {
-                if (err.isNotEmpty()) add("Hook 报错: $err")
-                if (!compatOk) add("缺失签名 (${compat.matchedItems}/${compat.totalItems}): ${compat.missingDetails.joinToString(", ")}")
-                if (verMismatch) add("版本不一致: 回执为 $reportedVer，当前已安装 ${compat.versionName}")
-                if (isoMismatch) add("策略待生效: 请点击下方「应用信息」强行停止 $label 并重新打开")
+                if (!compat.signatureVerified) {
+                    add("签名不受信任: 未通过微软 Office 官方签名证书校验，已拒绝检测其代码并拦截状态回执")
+                } else {
+                    if (err.isNotEmpty()) add("Hook 报错: $err")
+                    if (!compatOk) add("缺失签名 (${compat.matchedItems}/${compat.totalItems}): ${compat.missingDetails.joinToString(", ")}")
+                    if (verMismatch) add("版本不一致: 回执为 $reportedVer，当前已安装 ${compat.versionName}")
+                    if (isoMismatch) add("策略待生效: 请点击下方「应用信息」强行停止 $label 并重新打开")
+                }
             }
 
             if (errorReasons.isNotEmpty()) {
                 val errBody = errorReasons.joinToString("\n")
                 val fullErrorCopy = "$label ($pkg v${compat.versionName})\n$errBody"
                 llErrorBox.visibility = View.VISIBLE
-                val errBg = if (err.isNotEmpty() || !compatOk) R.color.status_err_bg else R.color.status_warn_bg
-                val errFg = if (err.isNotEmpty() || !compatOk) R.color.status_err_fg else R.color.status_warn_fg
+                val isHardError = !compat.signatureVerified || err.isNotEmpty() || !compatOk
+                val errBg = if (isHardError) R.color.status_err_bg else R.color.status_warn_bg
+                val errFg = if (isHardError) R.color.status_err_fg else R.color.status_warn_fg
                 llErrorBox.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, errBg))
                 tvErrorTitle.setTextColor(ContextCompat.getColor(this, errFg))
                 tvErrorCopyHint.setTextColor(ContextCompat.getColor(this, errFg))
@@ -828,7 +785,7 @@ class MainActivity : AppCompatActivity() {
             llInstalledList.addView(card)
         }
 
-        val installedIsolatedCount = installedList.count { (pkg, _) -> pkg in isolatedPackages }
+        val installedIsolatedCount = verifiedInstalledList.count { (pkg, _) -> pkg in isolatedPackages }
         if (installedList.isEmpty()) {
             tvNoInstalled.visibility = View.VISIBLE
             tvStatVerified.text = "0/0"
@@ -839,14 +796,20 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             tvNoInstalled.visibility = View.GONE
-            tvStatVerified.text = "$fullSuccessCount/${installedList.size}"
+            tvStatVerified.text = "$fullSuccessCount/${verifiedInstalledList.size}"
             tvStatIsolated.text = installedIsolatedCount.toString()
             tvStatActivity.text = "$totalRewrites / $totalSsoBlocks"
             if (service != null) {
-                tvHookSummary.text = if (installedIsolatedCount > 0) {
-                    "独立账户 $installedIsolatedCount 个 · 其余共享（已启用防串号保护）"
-                } else {
-                    "全部使用默认共享账户（已隔离 AdalKey 密钥防掉登录）"
+                val unverifiedCount = installedList.size - verifiedInstalledList.size
+                tvHookSummary.text = when {
+                    unverifiedCount > 0 && verifiedInstalledList.isEmpty() ->
+                        "检测到 $unverifiedCount 个未通过微软官方签名校验的应用，已拦截"
+                    unverifiedCount > 0 ->
+                        "已忽略 $unverifiedCount 个非微软签名应用 · 其余按配置运行"
+                    installedIsolatedCount > 0 ->
+                        "独立账户 $installedIsolatedCount 个 · 其余共享（已启用防串号保护）"
+                    else ->
+                        "全部使用默认共享账户（已隔离 AdalKey 密钥防掉登录）"
                 }
             }
         }
