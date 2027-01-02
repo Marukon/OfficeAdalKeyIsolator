@@ -18,9 +18,25 @@ enum class IsolationMode(val wireValue: String) {
 
 object IsolationConfig {
     const val ACTION_PING = "io.github.marukon.adalkeyisolator.ACTION_PING"
+    const val PERMISSION_PING = "io.github.marukon.adalkeyisolator.permission.PING_STATUS"
+    const val EXTRA_CALLER_TOKEN = "io.github.marukon.adalkeyisolator.EXTRA_CALLER_TOKEN"
     const val PREF_MODULE_CONFIG = "module_config"
     const val KEY_ACCOUNT_ISOLATION_ENABLED = "account_isolation_enabled"
     const val KEY_ISOLATED_PACKAGES = "isolated_packages"
+
+    fun isAuthorizedPingCaller(
+        expectedPackage: String,
+        tokenCreatorPackage: String?,
+        sentFromPackage: String?,
+        requireSentFromPackage: Boolean
+    ): Boolean {
+        if (expectedPackage.isBlank()) return false
+        if (tokenCreatorPackage != expectedPackage) return false
+        if (requireSentFromPackage) {
+            return sentFromPackage == expectedPackage
+        }
+        return sentFromPackage == null || sentFromPackage == expectedPackage
+    }
 
     fun resolveIsolatedPackages(prefs: SharedPreferences): Set<String> {
         return if (prefs.contains(KEY_ISOLATED_PACKAGES)) {

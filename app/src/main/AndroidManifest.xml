@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <permission
+        android:name="io.github.marukon.adalkeyisolator.permission.PING_STATUS"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="io.github.marukon.adalkeyisolator.permission.PING_STATUS" />
+
     <queries>
         <package android:name="com.microsoft.office.excel" />
         <package android:name="com.microsoft.office.word" />
