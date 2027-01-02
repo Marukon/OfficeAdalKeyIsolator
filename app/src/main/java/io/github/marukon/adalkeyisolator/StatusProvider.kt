@@ -14,16 +14,21 @@ class StatusProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (method != METHOD_REPORT || arg.isNullOrBlank() || extras == null) return null
         val ctx = context ?: return null
-
-        val callingUid = Binder.getCallingUid()
-        if (callingUid != Process.myUid()) {
-            val pkgs = ctx.packageManager.getPackagesForUid(callingUid) ?: return null
-            if (arg !in pkgs || arg !in TARGET_PACKAGE_SET) return null
+        if (!isAuthorizedReportCaller(
+                method = method,
+                arg = arg,
+                hasExtras = extras != null,
+                callingUid = Binder.getCallingUid(),
+                myUid = Process.myUid(),
+                packagesForUid = { uid -> ctx.packageManager.getPackagesForUid(uid) },
+                isVerifiedPackage = { pkg -> OfficePackageVerifier.isVerifiedOfficePackage(ctx.packageManager, pkg) },
+            )
+        ) {
+            return null
         }
 
-        saveReport(ctx, arg, extras)
+        saveReport(ctx, arg!!, extras!!)
         return Bundle().apply { putBoolean("ok", true) }
     }
 
@@ -71,6 +76,25 @@ class StatusProvider : ContentProvider() {
             "com.microsoft.office.onenote",
             "com.microsoft.office.officehubrow",
         )
+
+        internal fun isAuthorizedReportCaller(
+            method: String,
+            arg: String?,
+            hasExtras: Boolean,
+            callingUid: Int,
+            myUid: Int,
+            packagesForUid: (Int) -> Array<String>?,
+            isVerifiedPackage: (String) -> Boolean,
+        ): Boolean {
+            if (method != METHOD_REPORT || arg.isNullOrBlank() || !hasExtras) return false
+            if (arg !in TARGET_PACKAGE_SET) return false
+            if (callingUid != myUid) {
+                val pkgs = packagesForUid(callingUid) ?: return false
+                if (arg !in pkgs) return false
+                if (!isVerifiedPackage(arg)) return false
+            }
+            return true
+        }
 
         fun saveReport(ctx: Context, pkg: String, extras: Bundle) {
             val prefs = ctx.getSharedPreferences(PREF_HOOK_STATUS, Context.MODE_PRIVATE)

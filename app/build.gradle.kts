@@ -88,4 +88,5 @@ dependencies {
     implementation(libs.xposed.service)
     implementation(libs.androidx.appcompat)
     implementation(libs.material)
+    testImplementation(libs.junit)
 }
